@@ -1,0 +1,4927 @@
+# ==============================================================================
+# 🧪 공공데이터 기반 화공안전 법규 교차 검토 웹앱 (산업안전지도사 1인 회사 현장용)
+# 기술 스택: Streamlit + Neon(PostgreSQL/SQLAlchemy) + 국가법령정보센터/공공데이터 API + Gemini API
+# 실행 명령어: python -m streamlit run app.py
+# ==============================================================================
+
+# ------------------------------------------------------------------------------
+# [블록 1] 도구함 열기 (필요한 라이브러리 불러오기)
+# 비유: 현장 출장 전, 법전 조회용 단말기(requests), 문서 해독기(json/xml/bs4),
+#       클라우드 서류함 열쇠(sqlalchemy), AI 서기(genai)를 가방에서 꺼내는 단계입니다.
+# ------------------------------------------------------------------------------
+from datetime import date, datetime, timedelta, timezone
+import hmac
+import html
+import random
+import re
+import time
+from typing import Any, Dict, List, Optional, Tuple
+from urllib.parse import quote, unquote
+import xml.etree.ElementTree as ET
+
+from bs4 import BeautifulSoup
+import google.generativeai as genai
+import requests
+from sqlalchemy import create_engine, text
+from sqlalchemy.engine import Engine
+import streamlit as st
+import streamlit.components.v1 as components
+
+# Gemini API에서 발생하는 HTTP 오류(429, 503 등)를 정확히 잡아내기 위한 예외 모듈
+try:
+    from google.api_core import exceptions as google_exceptions
+except ImportError:
+    google_exceptions = None
+
+# 한국 표준시(KST, UTC+9): 해외 클라우드 서버에서도 항상 한국 날짜 기준으로 동작하게 합니다.
+KST = timezone(timedelta(hours=9))
+
+
+# ------------------------------------------------------------------------------
+# [블록 2] 스마트폰 화면 규격 맞추기 & 모바일 최적화 CSS
+# 비유: 넓은 PC 모니터가 아닌 스마트폰 세로 화면에 맞춰 버튼은 큼직하게,
+#       넓은 법령 비교표는 손가락으로 좌우 스크롤할 수 있게 인테리어하는 단계입니다.
+# ------------------------------------------------------------------------------
+st.set_page_config(
+    page_title="공공데이터 화공안전 법규 검토",
+    page_icon="🧪",
+    layout="centered",
+    initial_sidebar_state="collapsed",
+)
+
+MOBILE_CSS = """
+<style>
+    /* Streamlit 상단 고정 헤더바와 겹쳐 제목 윗부분이 잘리지 않도록 padding-top을 넉넉히 확보 */
+    .block-container {
+        padding-top: 3.8rem !important;
+        padding-bottom: 3rem;
+        padding-left: 1rem;
+        padding-right: 1rem;
+        max-width: 780px;
+    }
+    .app-header-title {
+        margin-top: 0.2rem;
+        margin-bottom: 0.2rem;
+        line-height: 1.35;
+    }
+    div.stButton > button, div.stFormSubmitButton > button, div.stDownloadButton > button {
+        min-height: 48px;
+        font-size: 1.02rem;
+        font-weight: 600;
+        border-radius: 10px;
+    }
+    /* 모바일에서 3법 교차 검토표와 구법/신법 비교표가 깨지지 않고 가로 스크롤되도록 처리 */
+    .stMarkdown table {
+        display: block;
+        overflow-x: auto;
+        white-space: nowrap;
+        width: 100%;
+    }
+    /* 원문 보관함 및 상세 원문 뷰어: 차분한 제목 크기(1.06~1.22rem)와 독립 스크롤 박스 */
+    .reg-scroll-box {
+        background-color: #ffffff;
+        border: 1px solid #cbd5e1;
+        border-radius: 10px;
+        padding: 0.95rem 1.05rem;
+        max-height: 430px;
+        overflow-y: auto;
+        font-size: 0.94rem;
+        line-height: 1.65;
+        color: #1e293b;
+        word-break: keep-all;
+        overflow-wrap: break-word;
+    }
+    .reg-h1 {
+        font-size: 1.2rem;
+        font-weight: 700;
+        line-height: 1.4;
+        color: #0f172a;
+        margin: 0.15rem 0 0.55rem 0;
+        padding-bottom: 0.35rem;
+        border-bottom: 1px solid #e2e8f0;
+    }
+    .reg-h2 {
+        font-size: 1.12rem;
+        font-weight: 700;
+        line-height: 1.42;
+        color: #1e293b;
+        margin: 0.75rem 0 0.4rem 0;
+    }
+    .reg-h3 {
+        font-size: 1.04rem;
+        font-weight: 700;
+        line-height: 1.45;
+        color: #1d4ed8;
+        margin: 0.65rem 0 0.3rem 0;
+    }
+    .reg-para {
+        margin: 0.25rem 0;
+    }
+    .reg-hr {
+        border: none;
+        border-top: 1px solid #e2e8f0;
+        margin: 0.6rem 0;
+    }
+    /* ASCII 별표·서식 깨짐 방지용 고정폭 독립 스크롤 박스 */
+    .reg-ascii-box {
+        font-family: "D2Coding", "NanumGothicCoding", Consolas, "Courier New", monospace;
+        font-size: 0.84rem;
+        line-height: 1.55;
+        background-color: #f8fafc;
+        border: 1px solid #cbd5e1;
+        border-radius: 8px;
+        padding: 0.8rem 0.95rem;
+        margin: 0.5rem 0;
+        max-height: 420px;
+        overflow-y: auto;
+        overflow-x: auto;
+        white-space: pre-wrap;
+        word-break: break-word;
+        color: #1e293b;
+    }
+    /* 파이프(|/│) 구분 별표 행을 정형화된 반응형 HTML 표로 표시 */
+    .reg-table-wrap {
+        width: 100%;
+        overflow-x: auto;
+        max-height: 420px;
+        overflow-y: auto;
+        margin: 0.5rem 0;
+        border: 1px solid #cbd5e1;
+        border-radius: 8px;
+    }
+    .reg-table {
+        width: 100%;
+        border-collapse: collapse;
+        font-size: 0.88rem;
+        line-height: 1.5;
+        background-color: #ffffff;
+    }
+    .reg-table th {
+        background-color: #f1f5f9;
+        color: #0f172a;
+        font-weight: 700;
+        text-align: left;
+        padding: 0.5rem 0.65rem;
+        border: 1px solid #cbd5e1;
+        white-space: normal;
+    }
+    .reg-table td {
+        padding: 0.45rem 0.65rem;
+        border: 1px solid #e2e8f0;
+        vertical-align: top;
+        white-space: normal;
+        word-break: break-word;
+    }
+    .reg-table tr:nth-child(even) td {
+        background-color: #f8fafc;
+    }
+    mark.kw-hl {
+        background-color: #fff3a8;
+        color: #0f172a;
+        padding: 0 2px;
+        border-radius: 2px;
+        font-weight: 600;
+    }
+    /* PDF 스타일 별표 구조화 렌더링(공통사항 계층 + 개별사항 카드/2단 레이아웃) */
+    .annex-major-head {
+        font-size: 1.08rem;
+        font-weight: 700;
+        color: #0f172a;
+        background-color: #eff6ff;
+        border-left: 4px solid #2563eb;
+        padding: 0.4rem 0.7rem;
+        border-radius: 0 6px 6px 0;
+        margin: 0.75rem 0 0.45rem 0;
+        line-height: 1.4;
+    }
+    .annex-sub-head {
+        font-size: 0.97rem;
+        font-weight: 700;
+        color: #1e3a8a;
+        margin: 0.55rem 0 0.25rem 0;
+        line-height: 1.45;
+    }
+    .annex-sub-item {
+        margin: 0.28rem 0 0.28rem 0.35rem;
+        line-height: 1.6;
+    }
+    .annex-num-item {
+        margin: 0.22rem 0 0.22rem 1.05rem;
+        line-height: 1.6;
+    }
+    .annex-alpha-item {
+        margin: 0.2rem 0 0.2rem 1.85rem;
+        line-height: 1.58;
+        color: #334155;
+    }
+    .annex-note-box {
+        background-color: #fffbeb;
+        border-left: 3px solid #f59e0b;
+        border-radius: 0 6px 6px 0;
+        padding: 0.45rem 0.7rem;
+        margin: 0.45rem 0 0.35rem 0.2rem;
+        font-size: 0.89rem;
+        line-height: 1.55;
+        color: #475569;
+    }
+    .annex-card {
+        border: 1px solid #cbd5e1;
+        border-radius: 10px;
+        background-color: #ffffff;
+        margin: 0.65rem 0;
+        overflow: hidden;
+        box-shadow: 0 1px 2px rgba(15, 23, 42, 0.04);
+    }
+    .annex-card-head {
+        background-color: #f1f5f9;
+        border-bottom: 1px solid #cbd5e1;
+        padding: 0.5rem 0.8rem;
+        font-size: 1.02rem;
+        font-weight: 700;
+        color: #0f172a;
+        line-height: 1.4;
+    }
+    .annex-card-grid {
+        display: grid;
+        grid-template-columns: repeat(auto-fit, minmax(250px, 1fr));
+        gap: 0.65rem;
+        padding: 0.7rem 0.8rem;
+    }
+    .annex-card-pane {
+        background-color: #f8fafc;
+        border: 1px solid #e2e8f0;
+        border-radius: 8px;
+        padding: 0.6rem 0.75rem;
+        font-size: 0.9rem;
+        line-height: 1.6;
+    }
+    .annex-pane-title {
+        font-size: 0.93rem;
+        font-weight: 700;
+        color: #1d4ed8;
+        margin-bottom: 0.35rem;
+        padding-bottom: 0.25rem;
+        border-bottom: 1px dashed #cbd5e1;
+    }
+    /* [별표 13] 유해·위험물질 규정량 전용 4열 표 & 비고(1~8번) 스타일 */
+    .annex13-table th:nth-child(1),
+    .annex13-table td:nth-child(1) {
+        width: 52px;
+        text-align: center;
+        font-weight: 700;
+        color: #334155;
+    }
+    .annex13-table td:nth-child(2) {
+        font-weight: 600;
+        color: #0f172a;
+        min-width: 150px;
+    }
+    .annex13-table td:nth-child(3) {
+        font-family: "D2Coding", Consolas, "Courier New", monospace;
+        font-size: 0.84rem;
+        color: #334155;
+        min-width: 130px;
+    }
+    .annex13-table td:nth-child(4) {
+        font-weight: 700;
+        color: #1d4ed8;
+        min-width: 120px;
+    }
+    .annex13-notes-section {
+        margin-top: 0.85rem;
+        padding: 0.75rem 0.9rem;
+        background-color: #fffbeb;
+        border: 1px solid #fde68a;
+        border-left: 4px solid #f59e0b;
+        border-radius: 0 8px 8px 0;
+        font-size: 0.9rem;
+        line-height: 1.62;
+        color: #1e293b;
+    }
+    .annex13-notes-title {
+        font-size: 0.98rem;
+        font-weight: 700;
+        color: #92400e;
+        margin-bottom: 0.45rem;
+        padding-bottom: 0.25rem;
+        border-bottom: 1px dashed #fcd34d;
+    }
+    .annex13-note-item {
+        margin: 0.3rem 0;
+    }
+    .annex13-note-sub {
+        margin: 0.2rem 0 0.2rem 1.25rem;
+        color: #334155;
+    }
+    .annex13-formula-box {
+        font-family: "D2Coding", Consolas, "Courier New", monospace;
+        background-color: #ffffff;
+        border: 1px solid #fcd34d;
+        border-radius: 6px;
+        padding: 0.4rem 0.65rem;
+        margin: 0.3rem 0 0.3rem 1.25rem;
+        font-size: 0.86rem;
+        color: #0f172a;
+        white-space: pre-wrap;
+    }
+</style>
+"""
+st.markdown(MOBILE_CSS, unsafe_allow_html=True)
+
+
+# ------------------------------------------------------------------------------
+# [블록 3] 비밀 금고(.streamlit/secrets.toml) 읽기 및 점검 함수
+# 비유: 출근하자마자 금고에서 API 열쇠와 DB 접속 주소가 제대로 들어 있는지 확인합니다.
+# ------------------------------------------------------------------------------
+def get_secret(key: str, default: str = "") -> str:
+    """secrets.toml에서 설정값을 안전하게 읽어오는 도우미 함수입니다."""
+    try:
+        return str(st.secrets.get(key, default)).strip()
+    except Exception:
+        return default
+
+
+def validate_core_secrets() -> List[str]:
+    """앱 실행에 반드시 필요한 핵심 키가 비어 있거나 예시 문구 그대로인지 확인합니다."""
+    required = ["APP_PASSWORD", "NEON_DATABASE_URL", "GEMINI_API_KEY"]
+    missing = []
+    for key in required:
+        val = get_secret(key)
+        if not val or "여기에_" in val or "ep-xxxx" in val:
+            missing.append(key)
+    return missing
+
+
+# ------------------------------------------------------------------------------
+# [블록 4] 1인 전용 단독 로그인 화면 (사무실 현관문 도어락)
+# 비유: 외부인이 내 고객사 정보와 유료 API를 쓰지 못하도록 나만 아는 암호로 잠급니다.
+# ------------------------------------------------------------------------------
+def render_login_gate() -> bool:
+    """로그인 성공 시 True, 아직 미인증 상태면 로그인 화면을 띄우고 False를 반환합니다."""
+    if st.session_state.get("authenticated", False):
+        return True
+
+    st.title("🔒 화공안전 법규 교차 검토")
+    st.caption("공공데이터 원문 기반 · 산업안전지도사 전용 모바일 웹앱")
+
+    with st.container(border=True):
+        st.subheader("단독 접속 인증")
+        with st.form("login_form"):
+            entered_pw = st.text_input(
+                "접속 암호",
+                type="password",
+                placeholder="secrets.toml에 설정한 APP_PASSWORD 입력",
+            )
+            submitted = st.form_submit_button("🔓 입장하기", type="primary", use_container_width=True)
+
+        if submitted:
+            correct_pw = get_secret("APP_PASSWORD")
+            # hmac.compare_digest: 문자열을 안전하게 비교하여 타이밍 공격을 예방합니다.
+            if entered_pw and hmac.compare_digest(entered_pw, correct_pw):
+                st.session_state["authenticated"] = True
+                st.rerun()
+            else:
+                st.error("암호가 일치하지 않습니다. 다시 입력해 주세요.")
+
+    st.info("💡 스마트폰 브라우저에서 '홈 화면에 추가'를 해두면 현장에서 앱처럼 바로 열 수 있습니다.")
+    return False
+
+
+# ------------------------------------------------------------------------------
+# [블록 5] Neon (PostgreSQL) 데이터베이스 연동 모듈 (SQLAlchemy + psycopg2)
+# 비유: 검토가 끝난 보고서를 보관하고 꺼내 보는 '클라우드 철제 서류 캐비닛'입니다.
+#       Neon은 일정 시간 쉬면 절전 모드에 들어가므로 pool_pre_ping=True로
+#       서류를 넣기 전 문이 열려 있는지 먼저 톡톡 두드려 확인합니다.
+# ------------------------------------------------------------------------------
+def normalize_neon_url(raw_url: str) -> str:
+    """
+    Neon 콘솔에서 복사한 접속 주소를 SQLAlchemy + psycopg2가 좋아하는 형태로 자동 정리합니다.
+    (예: postgres:// -> postgresql+psycopg2:// 변환, sslmode=require 보정)
+    """
+    url = raw_url.strip()
+    if url.startswith("postgres://"):
+        url = url.replace("postgres://", "postgresql+psycopg2://", 1)
+    elif url.startswith("postgresql://"):
+        url = url.replace("postgresql://", "postgresql+psycopg2://", 1)
+
+    if "sslmode=" not in url:
+        separator = "&" if "?" in url else "?"
+        url = f"{url}{separator}sslmode=require"
+    return url
+
+
+@st.cache_resource(show_spinner=False)
+def get_neon_engine(db_url: str) -> Engine:
+    """
+    Neon PostgreSQL 연결 엔진을 생성하고 앱 전체에서 재사용(캐싱)합니다.
+    최초 연결 시 compliance_logs 테이블이 없으면 자동으로 만들어 줍니다.
+    """
+    engine = create_engine(
+        normalize_neon_url(db_url),
+        pool_pre_ping=True,   # 절전 후 끊긴 연결을 자동 복구하는 필수 안전장치
+        pool_recycle=300,     # 5분마다 오래된 연결을 신선하게 교체
+        pool_size=3,
+        max_overflow=2,
+    )
+    init_sql = text(
+        """
+        CREATE TABLE IF NOT EXISTS compliance_logs (
+            id SERIAL PRIMARY KEY,
+            client_name TEXT NOT NULL,
+            review_date DATE NOT NULL DEFAULT CURRENT_DATE,
+            chemical_name TEXT NOT NULL,
+            handling_volume TEXT NOT NULL,
+            process_overview TEXT NOT NULL,
+            raw_public_data TEXT,
+            report_markdown TEXT NOT NULL,
+            created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+        );
+        CREATE INDEX IF NOT EXISTS idx_compliance_logs_client_date
+            ON compliance_logs (client_name, review_date DESC);
+
+        CREATE TABLE IF NOT EXISTS saved_regulations (
+            id SERIAL PRIMARY KEY,
+            source TEXT,
+            category TEXT,
+            doc_key TEXT UNIQUE,
+            title TEXT NOT NULL,
+            promulgation_info TEXT,
+            source_url TEXT,
+            full_text TEXT,
+            user_memo TEXT,
+            saved_at TIMESTAMP DEFAULT NOW()
+        );
+        CREATE INDEX IF NOT EXISTS idx_saved_regulations_saved_at
+            ON saved_regulations (saved_at DESC);
+        """
+    )
+    with engine.begin() as conn:
+        conn.execute(init_sql)
+    return engine
+
+
+def insert_compliance_log(
+    client_name: str,
+    review_date: str,
+    chemical_name: str,
+    handling_volume: str,
+    process_overview: str,
+    raw_public_data: str,
+    report_markdown: str,
+) -> int:
+    """Neon DB의 compliance_logs 테이블에 검토 이력 1건을 INSERT하고 새 번호(id)를 반환합니다."""
+    engine = get_neon_engine(get_secret("NEON_DATABASE_URL"))
+    insert_sql = text(
+        """
+        INSERT INTO compliance_logs (
+            client_name, review_date, chemical_name,
+            handling_volume, process_overview, raw_public_data, report_markdown
+        )
+        VALUES (
+            :client_name, :review_date, :chemical_name,
+            :handling_volume, :process_overview, :raw_public_data, :report_markdown
+        )
+        RETURNING id;
+        """
+    )
+    # 선택 입력 항목이 비어 있더라도 NOT NULL 제약에 걸리지 않도록 안전한 기본값 적용
+    safe_client = client_name.strip() or "미지정(단독 검색)"
+    safe_chemical = chemical_name.strip() or "미입력"
+    safe_volume = handling_volume.strip() or "미입력"
+    safe_process = process_overview.strip() or "미입력"
+
+    with engine.begin() as conn:
+        result = conn.execute(
+            insert_sql,
+            {
+                "client_name": safe_client,
+                "review_date": review_date,
+                "chemical_name": safe_chemical,
+                "handling_volume": safe_volume,
+                "process_overview": safe_process,
+                "raw_public_data": raw_public_data,
+                "report_markdown": report_markdown,
+            },
+        )
+        return int(result.scalar_one())
+
+
+def fetch_compliance_logs(search_client: str = "", limit: int = 30) -> List[Dict[str, Any]]:
+    """Neon DB에서 고객사별 과거 검토 이력을 최신순으로 조회합니다."""
+    engine = get_neon_engine(get_secret("NEON_DATABASE_URL"))
+    if search_client.strip():
+        query_sql = text(
+            """
+            SELECT id, client_name, review_date, chemical_name, handling_volume,
+                   process_overview, report_markdown, created_at
+            FROM compliance_logs
+            WHERE client_name ILIKE :keyword
+            ORDER BY review_date DESC, created_at DESC
+            LIMIT :limit;
+            """
+        )
+        params = {"keyword": f"%{search_client.strip()}%", "limit": limit}
+    else:
+        query_sql = text(
+            """
+            SELECT id, client_name, review_date, chemical_name, handling_volume,
+                   process_overview, report_markdown, created_at
+            FROM compliance_logs
+            ORDER BY review_date DESC, created_at DESC
+            LIMIT :limit;
+            """
+        )
+        params = {"limit": limit}
+
+    with engine.connect() as conn:
+        rows = conn.execute(query_sql, params).mappings().all()
+        return [dict(row) for row in rows]
+
+
+def delete_compliance_log(log_id: int) -> None:
+    """잘못 저장한 이력 1건을 Neon DB에서 삭제합니다."""
+    engine = get_neon_engine(get_secret("NEON_DATABASE_URL"))
+    with engine.begin() as conn:
+        conn.execute(text("DELETE FROM compliance_logs WHERE id = :id"), {"id": log_id})
+
+
+def upsert_saved_regulation(
+    source: str,
+    category: str,
+    doc_key: str,
+    title: str,
+    promulgation_info: str,
+    source_url: str,
+    full_text: str,
+    user_memo: str = "",
+) -> Tuple[int, int]:
+    """
+    법령·고시·KOSHA GUIDE 실제 전체 원문을 Neon DB의 saved_regulations 테이블에 저장(UPSERT)합니다.
+    같은 doc_key가 이미 존재하면 오류 없이 최신 원문과 메모로 덮어쓰기 업데이트합니다.
+    반환값: (저장된 행 ID, 저장된 원문 글자 수)
+    """
+    engine = get_neon_engine(get_secret("NEON_DATABASE_URL"))
+    safe_text = full_text or ""
+    safe_memo = (user_memo or "").strip()
+
+    upsert_sql = text(
+        """
+        INSERT INTO saved_regulations (
+            source, category, doc_key, title,
+            promulgation_info, source_url, full_text, user_memo, saved_at
+        )
+        VALUES (
+            :source, :category, :doc_key, :title,
+            :promulgation_info, :source_url, :full_text, :user_memo, NOW()
+        )
+        ON CONFLICT (doc_key) DO UPDATE SET
+            source = EXCLUDED.source,
+            category = EXCLUDED.category,
+            title = EXCLUDED.title,
+            promulgation_info = EXCLUDED.promulgation_info,
+            source_url = EXCLUDED.source_url,
+            full_text = EXCLUDED.full_text,
+            user_memo = CASE
+                WHEN EXCLUDED.user_memo <> '' THEN EXCLUDED.user_memo
+                ELSE saved_regulations.user_memo
+            END,
+            saved_at = NOW()
+        RETURNING id;
+        """
+    )
+    with engine.begin() as conn:
+        result = conn.execute(
+            upsert_sql,
+            {
+                "source": (source or "").strip(),
+                "category": (category or "").strip(),
+                "doc_key": doc_key.strip(),
+                "title": title.strip(),
+                "promulgation_info": (promulgation_info or "").strip(),
+                "source_url": (source_url or "").strip(),
+                "full_text": safe_text,
+                "user_memo": safe_memo,
+            },
+        )
+        saved_id = int(result.scalar_one())
+    return saved_id, len(safe_text)
+
+
+def fetch_saved_regulations(
+    category_filter: str = "전체",
+    search_keyword: str = "",
+    limit: int = 50,
+) -> List[Dict[str, Any]]:
+    """Neon DB의 saved_regulations 테이블에서 저장된 원문 목록을 구분·키워드로 조회합니다."""
+    engine = get_neon_engine(get_secret("NEON_DATABASE_URL"))
+    where_clauses: List[str] = []
+    params: Dict[str, Any] = {"limit": limit}
+
+    if category_filter == "법령":
+        where_clauses.append(
+            "((category ILIKE '%법%' OR category ILIKE '%령%' OR category ILIKE '%규칙%' OR source = '국가법령정보센터') "
+            "AND COALESCE(category, '') NOT ILIKE '%행정규칙%' "
+            "AND COALESCE(category, '') NOT ILIKE '%고시%' "
+            "AND COALESCE(category, '') NOT ILIKE '%훈령%' "
+            "AND COALESCE(category, '') NOT ILIKE '%예규%' "
+            "AND COALESCE(category, '') NOT ILIKE '%KOSHA%' "
+            "AND COALESCE(source, '') NOT ILIKE '%KOSHA%')"
+        )
+    elif category_filter == "고시·행정규칙":
+        where_clauses.append(
+            "(category ILIKE '%고시%' OR category ILIKE '%훈령%' OR category ILIKE '%예규%' "
+            "OR category ILIKE '%행정규칙%' OR source ILIKE '%행정규칙%')"
+        )
+    elif category_filter == "KOSHA GUIDE":
+        where_clauses.append(
+            "(category ILIKE '%KOSHA%' OR category ILIKE '%기술지침%' OR source ILIKE '%KOSHA%')"
+        )
+
+    if search_keyword.strip():
+        where_clauses.append(
+            "(title ILIKE :kw OR COALESCE(user_memo, '') ILIKE :kw "
+            "OR COALESCE(full_text, '') ILIKE :kw OR COALESCE(promulgation_info, '') ILIKE :kw)"
+        )
+        params["kw"] = f"%{search_keyword.strip()}%"
+
+    where_sql = f"WHERE {' AND '.join(where_clauses)}" if where_clauses else ""
+    query_sql = text(
+        f"""
+        SELECT id, source, category, doc_key, title,
+               promulgation_info, source_url, full_text, user_memo, saved_at
+        FROM saved_regulations
+        {where_sql}
+        ORDER BY saved_at DESC, id DESC
+        LIMIT :limit;
+        """
+    )
+    with engine.connect() as conn:
+        rows = conn.execute(query_sql, params).mappings().all()
+        return [dict(row) for row in rows]
+
+
+def update_saved_regulation_memo(reg_id: int, new_memo: str) -> None:
+    """저장된 원문의 개인 메모/태그를 수정합니다."""
+    engine = get_neon_engine(get_secret("NEON_DATABASE_URL"))
+    with engine.begin() as conn:
+        conn.execute(
+            text("UPDATE saved_regulations SET user_memo = :memo WHERE id = :id"),
+            {"memo": (new_memo or "").strip(), "id": reg_id},
+        )
+
+
+def delete_saved_regulation(reg_id: int) -> None:
+    """저장된 원문 1건을 Neon DB에서 삭제합니다."""
+    engine = get_neon_engine(get_secret("NEON_DATABASE_URL"))
+    with engine.begin() as conn:
+        conn.execute(text("DELETE FROM saved_regulations WHERE id = :id"), {"id": reg_id})
+
+
+# ------------------------------------------------------------------------------
+# [블록 6] 공공 API 공통 통신 및 JSON/XML 안전 파싱 도우미 (+ 민감 키 마스킹)
+# 비유: 관공서 서버에 서류를 요청했을 때 JSON이나 XML 중 어떤 봉투로 오든
+#       찢어지지 않게 안전하게 개봉하고, 오류가 나더라도 내 비밀 API 키는
+#       절대 화면에 노출되지 않게 검은펜(***)으로 가려주는 보안 요원입니다.
+# ------------------------------------------------------------------------------
+def mask_sensitive_text(raw_text: Any) -> str:
+    """
+    에러 메시지나 URL에 포함된 serviceKey, OC, API 키 원문을 '***'로 마스킹합니다.
+    """
+    masked = str(raw_text or "")
+    # 1) URL 쿼리 파라미터 형태 마스킹 (serviceKey=..., OC=..., apiKey=..., key=...)
+    masked = re.sub(
+        r"(?i)([?&](?:serviceKey|oc|apiKey|key|password|token)=)([^&\s'\"<>]+)",
+        r"\1***",
+        masked,
+    )
+    # 2) secrets.toml에 등록된 실제 키 원문(인코딩/디코딩 버전 모두) 직접 치환
+    for secret_key in ("DATA_GO_KR_API_KEY", "LAW_API_OC", "GEMINI_API_KEY", "APP_PASSWORD"):
+        val = get_secret(secret_key)
+        if val and len(val) >= 4 and "여기에_" not in val:
+            for variant in {val, unquote(val), quote(val, safe="")}:
+                if variant and len(variant) >= 4:
+                    masked = masked.replace(variant, "***")
+    return masked
+
+
+def clean_request_params(params: Optional[Dict[str, Any]]) -> Dict[str, Any]:
+    """값이 비어 있거나(None, 빈 문자열) 공백뿐인 파라미터는 요청에서 제외합니다."""
+    if not params:
+        return {}
+    cleaned: Dict[str, Any] = {}
+    for k, v in params.items():
+        if v is None:
+            continue
+        if isinstance(v, str) and not v.strip():
+            continue
+        cleaned[k] = v
+    return cleaned
+
+
+def mask_params_dict(params: Optional[Dict[str, Any]]) -> Dict[str, Any]:
+    """디버그 표시용 파라미터 딕셔너리에서 serviceKey, OC 등 민감 값을 '***'로 마스킹합니다."""
+    if not params:
+        return {}
+    sensitive_keys = {"servicekey", "oc", "apikey", "key", "password", "token"}
+    masked: Dict[str, Any] = {}
+    for k, v in params.items():
+        if str(k).lower() in sensitive_keys:
+            masked[k] = "***"
+        else:
+            masked[k] = mask_sensitive_text(v)
+    return masked
+
+
+def build_debug_record(
+    api_name: str,
+    url: str,
+    params: Optional[Dict[str, Any]],
+    status_code: Optional[int],
+    response_text: str,
+    note: str = "",
+) -> Dict[str, Any]:
+    """API 호출 디버그 정보(마스킹된 요청 URL·파라미터, HTTP 상태코드, 응답 원문 500자)를 생성합니다."""
+    return {
+        "api_name": api_name,
+        "url": mask_sensitive_text(url),
+        "params": mask_params_dict(params),
+        "status_code": status_code,
+        "response_preview": mask_sensitive_text((response_text or "")[:500]),
+        "note": mask_sensitive_text(note),
+    }
+
+
+BROWSER_USER_AGENT = (
+    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+    "AppleWebKit/537.36 (KHTML, like Gecko) "
+    "Chrome/131.0.0.0 Safari/537.36"
+)
+
+
+def _build_request_headers(url: str, custom_headers: Optional[Dict[str, str]] = None) -> Dict[str, str]:
+    """요청 대상 URL에 맞는 기본 HTTP 헤더를 구성합니다. (law.go.kr 호출 시 브라우저 User-Agent + Referer 자동 적용)"""
+    req_headers: Dict[str, str] = {
+        "User-Agent": BROWSER_USER_AGENT,
+        "Accept": "application/json, application/xml, text/xml, */*;q=0.8",
+        "Accept-Language": "ko-KR,ko;q=0.9,en-US;q=0.8,en;q=0.7",
+    }
+    if "law.go.kr" in (url or "").lower():
+        req_headers["Referer"] = "https://open.law.go.kr/"
+    if custom_headers:
+        req_headers.update(custom_headers)
+    return req_headers
+
+
+def http_get_with_retry(
+    url: str,
+    params: Optional[Dict[str, Any]] = None,
+    headers: Optional[Dict[str, str]] = None,
+    timeout: Tuple[int, int] = (5, 15),
+    max_retries: int = 2,
+) -> requests.Response:
+    """공공 API 호출 시 일시적인 네트워크 끊김이나 5xx 서버 오류에 대비해 재시도하며, 오류 시 키를 마스킹합니다."""
+    default_headers = _build_request_headers(url, headers)
+    clean_params = clean_request_params(params)
+
+    last_err: Optional[Exception] = None
+    for attempt in range(max_retries + 1):
+        try:
+            resp = requests.get(url, params=clean_params, headers=default_headers, timeout=timeout)
+            if resp.status_code in (429, 500, 502, 503, 504) and attempt < max_retries:
+                time.sleep(1.5 * (attempt + 1))
+                continue
+            resp.raise_for_status()
+            return resp
+        except requests.RequestException as err:
+            last_err = err
+            if attempt < max_retries:
+                time.sleep(1.5 * (attempt + 1))
+                continue
+            raise RuntimeError(mask_sensitive_text(str(err))) from None
+    raise RuntimeError(f"HTTP 요청 실패: {mask_sensitive_text(str(last_err))}")
+
+
+def http_get_safe_with_debug(
+    url: str,
+    params: Optional[Dict[str, Any]] = None,
+    headers: Optional[Dict[str, str]] = None,
+    timeout: Tuple[int, int] = (5, 15),
+    max_retries: int = 2,
+) -> Tuple[Optional[requests.Response], Optional[int], str, Optional[str], str]:
+    """
+    HTTP 4xx/5xx 응답이 오더라도 상태 코드와 실제 응답 원문(앞 500자 확인용)을 잃지 않고 돌려줍니다.
+    반환값: (Response 객체 또는 None, HTTP 상태코드, 실제 응답 텍스트, 마스킹된 오류 메시지, 마스킹된 최종 요청 URL)
+    """
+    default_headers = _build_request_headers(url, headers)
+    clean_params = clean_request_params(params)
+
+    last_resp: Optional[requests.Response] = None
+    last_err: Optional[Exception] = None
+    for attempt in range(max_retries + 1):
+        try:
+            resp = requests.get(url, params=clean_params, headers=default_headers, timeout=timeout)
+            last_resp = resp
+            if resp.status_code in (429, 500, 502, 503, 504) and attempt < max_retries:
+                time.sleep(1.5 * (attempt + 1))
+                continue
+            final_url = mask_sensitive_text(resp.url)
+            if resp.status_code >= 400:
+                return (
+                    resp,
+                    resp.status_code,
+                    resp.text or "",
+                    f"HTTP {resp.status_code} 오류 ({final_url})",
+                    final_url,
+                )
+            return resp, resp.status_code, resp.text or "", None, final_url
+        except requests.RequestException as err:
+            last_err = err
+            if attempt < max_retries:
+                time.sleep(1.5 * (attempt + 1))
+                continue
+            status_code = last_resp.status_code if last_resp is not None else None
+            raw_text = (last_resp.text or "") if last_resp is not None else ""
+            final_url = mask_sensitive_text(last_resp.url if last_resp is not None else url)
+            return None, status_code, raw_text, mask_sensitive_text(str(err)), final_url
+    return None, None, "", mask_sensitive_text(str(last_err)), mask_sensitive_text(url)
+
+
+def xml_element_to_dict(elem: ET.Element) -> Any:
+    """XML 트리 구조를 파이썬 딕셔너리(dict)로 재귀 변환하는 번역기입니다."""
+    children = list(elem)
+    if not children:
+        return (elem.text or "").strip()
+
+    result: Dict[str, Any] = {}
+    for child in children:
+        tag = child.tag.split("}")[-1]  # 네임스페이스 제거
+        child_val = xml_element_to_dict(child)
+        if tag in result:
+            if not isinstance(result[tag], list):
+                result[tag] = [result[tag]]
+            result[tag].append(child_val)
+        else:
+            result[tag] = child_val
+    return result
+
+
+def safe_parse_json_or_xml(resp: requests.Response) -> Tuple[Optional[Dict[str, Any]], Optional[str]]:
+    """
+    공공 API 응답을 JSON → XML 순서로 안전하게 파싱합니다.
+    HTML 안내 페이지(미승인, IP 차단, OC 오류, script 경고창 등)가 내려온 경우
+    조용히 넘어가지 않고 원인을 추출해 명확한 오류 메시지로 반환합니다.
+    """
+    raw_text = (resp.text or "").strip()
+    if not raw_text:
+        return None, "API가 빈 응답을 반환했습니다."
+
+    # 1) HTML/JavaScript 안내·오류 페이지 조기 감지 (미승인, IP 차단, OC 오류 등)
+    lower_head = raw_text[:600].lower()
+    html_markers = ("<html", "<!doctype html", "<script", "<body", "<head", "<title")
+    if any(marker in lower_head for marker in html_markers):
+        readable = re.sub(r"\s+", " ", BeautifulSoup(raw_text, "html.parser").get_text(" ", strip=True)).strip()
+        hint = f" — 안내 문구: {readable[:180]}" if readable else ""
+        return None, mask_sensitive_text(
+            f"API가 JSON/XML 대신 HTML/안내 페이지를 반환했습니다(미승인·OC 오류·IP 차단 여부 확인 필요){hint}"
+        )
+
+    # 2) JSON 파싱 시도
+    if raw_text.startswith("{") or raw_text.startswith("["):
+        try:
+            parsed = resp.json()
+            if isinstance(parsed, dict):
+                return parsed, None
+            return {"data": parsed}, None
+        except ValueError as json_err:
+            return None, f"JSON 파싱 오류: {json_err}"
+
+    # 3) XML 파싱 시도
+    try:
+        root = ET.fromstring(raw_text.encode("utf-8"))
+        parsed_xml = {root.tag.split("}")[-1]: xml_element_to_dict(root)}
+
+        # 공공데이터포털 표준 인증 오류(<OpenAPI_ServiceResponse>) 감지
+        if "OpenAPI_ServiceResponse" in parsed_xml:
+            header = parsed_xml["OpenAPI_ServiceResponse"].get("cmmMsgHeader", {})
+            reason_code = header.get("returnReasonCode") or ""
+            err_msg = header.get("returnAuthMsg") or header.get("errMsg") or "공공데이터포털 인증 오류"
+            code_part = f"(코드 {reason_code}) " if reason_code else ""
+            return None, mask_sensitive_text(f"공공데이터포털 API 오류 {code_part}: {err_msg}")
+
+        return parsed_xml, None
+    except ET.ParseError as xml_err:
+        return None, f"XML/JSON 파싱 실패 (예상치 못한 텍스트 응답): {xml_err}"
+
+
+def ensure_list(val: Any) -> List[Any]:
+    """API 결과가 1건이면 dict, 여러 건이면 list로 오는 불규칙한 구조를 항상 list로 통일합니다."""
+    if val is None or val == "":
+        return []
+    if isinstance(val, list):
+        return val
+    return [val]
+
+
+def extract_keywords_from_inputs(chemical_name: str, process_overview: str) -> List[str]:
+    """사용자 입력값에서 법령 조항 필터링에 쓸 핵심 단어를 추출합니다."""
+    base_safety_terms = [
+        "인허가", "허가", "신고", "설비", "기준", "규정량", "노출기준",
+        "공정안전", "유해화학물질", "위험물", "방폭", "국소배기", "저장", "취급",
+    ]
+    raw_tokens = re.findall(r"[가-힣A-Za-z0-9-]{2,}", f"{chemical_name} {process_overview}")
+    # 너무 흔한 조사/단어 제외 후 상위 키워드 결합
+    unique_tokens = []
+    for tok in raw_tokens:
+        if tok not in unique_tokens and len(tok) >= 2:
+            unique_tokens.append(tok)
+    return unique_tokens[:15] + base_safety_terms
+
+
+def is_revised_within_years(date_str: str, years: int = 3) -> bool:
+    """YYYYMMDD 형식의 시행일자가 최근 N년 이내인지 판별합니다."""
+    digits = re.sub(r"\D", "", str(date_str or ""))
+    if len(digits) != 8:
+        return False
+    try:
+        target_dt = datetime.strptime(digits, "%Y%m%d").date()
+        cutoff = datetime.now(KST).date() - timedelta(days=365 * years)
+        return target_dt >= cutoff
+    except ValueError:
+        return False
+
+
+def format_yyyymmdd(date_str: str) -> str:
+    """20240517 -> 2024-05-17 형태로 읽기 좋게 바꿉니다."""
+    digits = re.sub(r"\D", "", str(date_str or ""))
+    if len(digits) == 8:
+        return f"{digits[:4]}-{digits[4:6]}-{digits[6:8]}"
+    return str(date_str or "확인불가")
+
+
+# ------------------------------------------------------------------------------
+# [블록 7] 1단계 모듈: 국가법령정보센터 Open API 법령 검색 모듈
+# 비유: 3대 화공안전 법령(산안법·화관법·위험물안전관리법)의 법→시행령→시행규칙→고시와
+#       최근 3년 개정 원문을 국가법령정보센터에서 직접 팩스로 받아오는 '법령 조사관'입니다.
+# ------------------------------------------------------------------------------
+LAW_SEARCH_URL = "https://www.law.go.kr/DRF/lawSearch.do"
+LAW_SERVICE_URL = "https://www.law.go.kr/DRF/lawService.do"
+
+
+def _extract_relevant_articles_from_law_detail(
+    law_detail: Dict[str, Any],
+    keywords: List[str],
+    max_articles: int = 8,
+    max_chars_per_article: int = 650,
+) -> Tuple[str, str]:
+    """
+    법령 본문(JSON/XML 변환 결과)에서 제개정 이유와 현장 조건과 관련 높은 핵심 조문을 원문 그대로 발췌합니다.
+    """
+    # JSON은 최상위가 {"법령": {...}}, XML 변환도 {"법령": {...}} 구조가 일반적입니다.
+    law_body = law_detail.get("법령", law_detail)
+    if not isinstance(law_body, dict):
+        return "", ""
+
+    # 1) 개정이유 원문 추출 (최근 3년 개정 분석의 1차 근거)
+    revision_reason = ""
+    reason_node = law_body.get("개정이유")
+    if isinstance(reason_node, dict):
+        revision_reason = str(reason_node.get("개정이유내용", "")).strip()
+    elif isinstance(reason_node, str):
+        revision_reason = reason_node.strip()
+    if len(revision_reason) > 900:
+        revision_reason = revision_reason[:900] + "... (이하 생략)"
+
+    # 2) 조문 단위 원문 추출
+    jomun_section = law_body.get("조문", {})
+    jomun_units = ensure_list(jomun_section.get("조문단위") if isinstance(jomun_section, dict) else None)
+
+    scored_articles: List[Tuple[int, str]] = []
+    for unit in jomun_units:
+        if not isinstance(unit, dict):
+            continue
+        art_no = str(unit.get("조문번호", "")).strip()
+        art_title = str(unit.get("조문제목", "")).strip()
+        art_content = str(unit.get("조문내용", "")).strip()
+
+        # 항/호 내용도 함께 평탄화
+        hang_texts = []
+        for hang in ensure_list(unit.get("항")):
+            if isinstance(hang, dict):
+                h_txt = str(hang.get("항내용", "")).strip()
+                if h_txt:
+                    hang_texts.append(h_txt)
+                for ho in ensure_list(hang.get("호")):
+                    if isinstance(ho, dict) and ho.get("호내용"):
+                        hang_texts.append(str(ho.get("호내용")).strip())
+            elif isinstance(hang, str):
+                hang_texts.append(hang.strip())
+
+        full_text = " ".join([t for t in [art_content] + hang_texts if t])
+        if not full_text:
+            continue
+
+        # 입력 키워드와 겹치는 개수로 관련도 점수 계산
+        score = sum(1 for kw in keywords if kw.lower() in full_text.lower() or kw.lower() in art_title.lower())
+        if score > 0:
+            snippet = full_text[:max_chars_per_article] + ("..." if len(full_text) > max_chars_per_article else "")
+            formatted = f"- 제{art_no}조({art_title}): {snippet}"
+            scored_articles.append((score, formatted))
+
+    scored_articles.sort(key=lambda x: x[0], reverse=True)
+    selected_text = "\n".join([item[1] for item in scored_articles[:max_articles]])
+    return revision_reason, selected_text
+
+
+def _fetch_old_and_new_snippet(oc_code: str, law_name: str) -> str:
+    """
+    국가법령정보센터 '신구법 비교(target=oldAndNew)' API를 조회해
+    구법 vs 신법 변경 원문이 있으면 발췌합니다.
+    """
+    try:
+        search_resp = http_get_with_retry(
+            LAW_SEARCH_URL,
+            params={"OC": oc_code, "target": "oldAndNew", "type": "JSON", "query": law_name, "display": 3},
+        )
+        parsed, err = safe_parse_json_or_xml(search_resp)
+        if err or not parsed:
+            return ""
+
+        root = parsed.get("OldAndNewSearch", parsed)
+        items = ensure_list(root.get("oldAndNew") if isinstance(root, dict) else None)
+        if not items:
+            return ""
+
+        # 법령명이 정확히 일치하는 최신 신구법 비교 1건 선택
+        matched = None
+        for item in items:
+            if isinstance(item, dict) and str(item.get("법령명한글", "")).strip() == law_name:
+                matched = item
+                break
+        if not matched:
+            matched = items[0] if isinstance(items[0], dict) else None
+        if not matched:
+            return ""
+
+        mst = matched.get("신구법일련번호") or matched.get("법령일련번호")
+        if not mst:
+            return ""
+
+        detail_resp = http_get_with_retry(
+            LAW_SERVICE_URL,
+            params={"OC": oc_code, "target": "oldAndNew", "MST": mst, "type": "JSON"},
+        )
+        detail_parsed, detail_err = safe_parse_json_or_xml(detail_resp)
+        if detail_err or not detail_parsed:
+            return ""
+
+        # 신구법 비교 원문 중 핵심 1,200자 발췌
+        raw_summary = str(detail_parsed)
+        raw_summary = re.sub(r"\s+", " ", raw_summary)
+        return raw_summary[:1200] + ("..." if len(raw_summary) > 1200 else "")
+    except Exception:
+        return ""
+
+
+def module1_search_public_laws(
+    chemical_name: str,
+    process_overview: str,
+    progress_callback=None,
+) -> Tuple[str, List[str]]:
+    """
+    [1단계 모듈] 국가법령정보센터 Open API를 호출하여
+    산업안전보건법, 화학물질관리법, 위험물안전관리법의 수직 계층(법/시행령/시행규칙/고시)
+    원문과 최근 3년 이내 개정 정보를 수집합니다.
+
+    반환값: (수집된 공공데이터 원문 텍스트, 수집 상태 로그 리스트)
+    """
+    oc_code = get_secret("LAW_API_OC")
+    logs: List[str] = []
+
+    if not oc_code or "여기에_" in oc_code:
+        msg = (
+            "[1단계 법령 API 수집 결과]\n"
+            "- 상태: 국가법령정보센터 Open API 인증코드(LAW_API_OC)가 설정되지 않았습니다.\n"
+            "- 처리 지침: 모든 법령 수치 및 조항은 반드시 [국가법령정보센터 직접 검색 요망]으로 표기하세요."
+        )
+        logs.append("⚠️ LAW_API_OC 미설정 → 국가법령정보센터 API 호출 생략")
+        return msg, logs
+
+    keywords = extract_keywords_from_inputs(chemical_name, process_overview)
+
+    # 3대 법령의 수직 계층 검색 목록 (법률 → 시행령 → 시행규칙)
+    target_statutes = [
+        ("산업안전보건법", "law"),
+        ("산업안전보건법 시행령", "law"),
+        ("산업안전보건법 시행규칙", "law"),
+        ("산업안전보건기준에 관한 규칙", "law"),
+        ("화학물질관리법", "law"),
+        ("화학물질관리법 시행령", "law"),
+        ("화학물질관리법 시행규칙", "law"),
+        ("위험물안전관리법", "law"),
+        ("위험물안전관리법 시행령", "law"),
+        ("위험물안전관리법 시행규칙", "law"),
+        # 주요 관련 고시(행정규칙)
+        ("화학물질 및 물리적 인자의 노출기준", "admrul"),
+        ("공정안전보고서의 제출", "admrul"),
+    ]
+
+    collected_sections: List[str] = ["=== [1단계: 국가법령정보센터 Open API 수집 원문] ==="]
+    success_count = 0
+
+    for idx, (query_name, api_target) in enumerate(target_statutes, start=1):
+        if progress_callback:
+            progress_callback(f"📜 [1/3 단계] 국가법령정보센터 조회 중 ({idx}/{len(target_statutes)}): {query_name}")
+
+        try:
+            search_params: Dict[str, Any] = {
+                "OC": oc_code,
+                "target": api_target,
+                "type": "JSON",
+                "query": query_name,
+                "display": 10,
+            }
+            search_resp = http_get_with_retry(LAW_SEARCH_URL, params=search_params)
+            parsed, parse_err = safe_parse_json_or_xml(search_resp)
+            if parse_err or not parsed:
+                logs.append(f"⚠️ '{query_name}' 목록 조회 파싱 실패: {parse_err}")
+                collected_sections.append(f"\n■ {query_name}: [국가법령정보센터 직접 검색 요망] (사유: {parse_err})")
+                continue
+
+            # target='law' -> LawSearch.law / target='admrul' -> AdmRulSearch.admrul
+            if api_target == "law":
+                root = parsed.get("LawSearch", parsed)
+                items = ensure_list(root.get("law") if isinstance(root, dict) else None)
+                name_field, id_field = "법령명한글", "법령일련번호"
+            else:
+                root = parsed.get("AdmRulSearch", parsed)
+                items = ensure_list(root.get("admrul") if isinstance(root, dict) else None)
+                name_field, id_field = "행정규칙명", "행정규칙일련번호"
+
+            if not items:
+                logs.append(f"ℹ️ '{query_name}' 검색 결과 없음")
+                collected_sections.append(f"\n■ {query_name}: [국가법령정보센터 직접 검색 요망] (API 검색 결과 0건)")
+                continue
+
+            # 현행 법령 중 이름이 가장 정확히 일치하는 1건 선택
+            chosen = None
+            for item in items:
+                if not isinstance(item, dict):
+                    continue
+                item_name = str(item.get(name_field, "")).strip()
+                if item_name == query_name:
+                    chosen = item
+                    break
+            if chosen is None:
+                chosen = items[0] if isinstance(items[0], dict) else None
+            if chosen is None:
+                collected_sections.append(f"\n■ {query_name}: [국가법령정보센터 직접 검색 요망]")
+                continue
+
+            exact_name = str(chosen.get(name_field, query_name)).strip()
+            mst_id = str(chosen.get(id_field, "")).strip()
+            promulgation_dt = format_yyyymmdd(chosen.get("공포일자") or chosen.get("발령일자") or "")
+            effective_dt_raw = chosen.get("시행일자") or ""
+            effective_dt = format_yyyymmdd(effective_dt_raw)
+            rev_type = str(chosen.get("제개정구분명", "확인불가")).strip()
+            recent_3yr = "예(최근 3년 이내 시행)" if is_revised_within_years(effective_dt_raw, 3) else "아니오(3년 초과 또는 미확인)"
+
+            section_lines = [
+                f"\n■ [{exact_name}] (구분: {'법령' if api_target == 'law' else '행정규칙/고시'})",
+                f"- 일련번호: {mst_id or '미확인'} | 제개정구분: {rev_type}",
+                f"- 공포/발령일자: {promulgation_dt} | 시행일자: {effective_dt} | 최근 3년 이내 개정 여부: {recent_3yr}",
+            ]
+
+            # 법령/행정규칙 상세 본문 API 조회
+            if mst_id:
+                service_params = {
+                    "OC": oc_code,
+                    "target": api_target,
+                    "type": "JSON",
+                }
+                if api_target == "law":
+                    service_params["MST"] = mst_id
+                else:
+                    service_params["ID"] = mst_id
+
+                try:
+                    detail_resp = http_get_with_retry(LAW_SERVICE_URL, params=service_params)
+                    detail_parsed, detail_err = safe_parse_json_or_xml(detail_resp)
+                    if not detail_err and detail_parsed:
+                        if api_target == "law":
+                            rev_reason, articles_txt = _extract_relevant_articles_from_law_detail(
+                                detail_parsed, keywords=keywords
+                            )
+                            if rev_reason:
+                                section_lines.append(f"- [개정이유 원문]: {rev_reason}")
+                            if articles_txt:
+                                section_lines.append(f"- [관련 발췌 조문 원문]:\n{articles_txt}")
+                            else:
+                                section_lines.append("- [관련 발췌 조문 원문]: 키워드 매칭 조문 없음 → [국가법령정보센터 직접 검색 요망]")
+                        else:
+                            # 행정규칙(고시) 원문 발췌
+                            admrul_body = detail_parsed.get("AdmRulService", detail_parsed)
+                            raw_admrul = re.sub(r"\s+", " ", str(admrul_body))
+                            section_lines.append(f"- [고시 원문 발췌]: {raw_admrul[:1400]}...")
+                    else:
+                        section_lines.append(f"- [본문 조회 실패]: {detail_err} → [국가법령정보센터 직접 검색 요망]")
+                except Exception as detail_exc:
+                    section_lines.append(f"- [본문 조회 오류]: {detail_exc} → [국가법령정보센터 직접 검색 요망]")
+
+            # 법률(3대 모법)이고 최근 3년 이내 개정이라면 신구법 비교 원문 추가 조회
+            if api_target == "law" and query_name in ("산업안전보건법", "화학물질관리법", "위험물안전관리법"):
+                old_new = _fetch_old_and_new_snippet(oc_code, exact_name)
+                if old_new:
+                    section_lines.append(f"- [신구법 비교 API 원문 발췌]: {old_new}")
+
+            collected_sections.append("\n".join(section_lines))
+            success_count += 1
+            logs.append(f"✅ '{exact_name}' 원문 수집 완료 (시행일: {effective_dt})")
+
+        except Exception as exc:
+            safe_exc = mask_sensitive_text(exc)
+            logs.append(f"❌ '{query_name}' API 통신 오류: {safe_exc}")
+            collected_sections.append(f"\n■ {query_name}: [국가법령정보센터 직접 검색 요망] (통신 오류: {safe_exc})")
+
+    if success_count == 0:
+        collected_sections.append(
+            "\n⚠️ 주의: 국가법령정보센터 Open API에서 수집된 법령 원문이 0건입니다. "
+            "모든 법령 항목은 반드시 [국가법령정보센터 직접 검색 요망]으로 기재하세요."
+        )
+
+    return "\n".join(collected_sections), logs
+
+
+# ------------------------------------------------------------------------------
+# [블록 8] 2단계 모듈: 공공데이터포털 KOSHA 스마트검색 API + 공개 검색 폴백
+# 공식 활용가이드 명세(16. 한국산업안전보건공단_안전보건법령 스마트검색 오픈API활용가이드.docx):
+#   - 요청 URL: https://apis.data.go.kr/B552468/srch/smartSearch
+#   - 필수 파라미터(5종): serviceKey, pageNo, numOfRows, searchValue, category
+#   - category 코드: 0(전체), 1(산안법), 2(시행령), 3(시행규칙), 4(기준규칙),
+#                    5(고시·훈령·예규), 6(미디어), 7(KOSHA GUIDE),
+#                    8(중대재해처벌법), 9(중대재해처벌법 시행령), 11(취업제한규칙)
+# ------------------------------------------------------------------------------
+DEFAULT_KOSHA_API_URL = "https://apis.data.go.kr/B552468/srch/smartSearch"
+DEFAULT_KOSHA_SEARCH_PARAM = "searchValue"
+# 공식 활용가이드(16. 한국산업안전보건공단_안전보건법령 스마트검색 오픈API활용가이드.docx) 기준
+# 요청 파라미터명: category / KOSHA GUIDE(안전보건기술지침) 전용 코드값: "7"
+KOSHA_GUIDE_CATEGORY_CODE = "7"
+# 안전보건공단 신규 산업안전포털 공식 기술지원규정(KOSHA GUIDE) 검색 페이지 (구형 guidanceSearch.do 404 대체)
+KOSHA_PORTAL_GUIDE_URL = "https://portal.kosha.or.kr/archive/resources/tech-support/search"
+
+KOSHA_CATEGORY_LABELS: Dict[str, str] = {
+    "0": "전체",
+    "1": "산업안전보건법",
+    "2": "산업안전보건법 시행령",
+    "3": "산업안전보건법 시행규칙",
+    "4": "산업안전보건기준에 관한 규칙",
+    "5": "고시·훈령·예규",
+    "6": "안전보건 미디어",
+    "7": "KOSHA GUIDE",
+    "8": "중대재해처벌법",
+    "9": "중대재해처벌법 시행령",
+    "11": "유해·위험작업의 취업 제한에 관한 규칙",
+}
+
+# 국가법령정보센터 공식 한글 법령주소(/법령/법령명, /법령별표서식/(법령명,별표N))용 공백 제거 법령명 매핑
+KOSHA_LAW_SLUG_BY_CODE: Dict[str, str] = {
+    "1": "산업안전보건법",
+    "2": "산업안전보건법시행령",
+    "3": "산업안전보건법시행규칙",
+    "4": "산업안전보건기준에관한규칙",
+    "8": "중대재해처벌등에관한법률",
+    "9": "중대재해처벌등에관한법률시행령",
+    "11": "유해·위험작업의취업제한에관한규칙",
+}
+
+KOSHA_LAW_SLUG_ALIASES: Dict[str, str] = {
+    "산업안전보건법": "산업안전보건법",
+    "산업안전보건법시행령": "산업안전보건법시행령",
+    "산업안전보건법시행규칙": "산업안전보건법시행규칙",
+    "산업안전보건기준에관한규칙": "산업안전보건기준에관한규칙",
+    "중대재해처벌법": "중대재해처벌등에관한법률",
+    "중대재해처벌등에관한법률": "중대재해처벌등에관한법률",
+    "중대재해처벌법시행령": "중대재해처벌등에관한법률시행령",
+    "중대재해처벌등에관한법률시행령": "중대재해처벌등에관한법률시행령",
+    "유해·위험작업취업제한규칙": "유해·위험작업의취업제한에관한규칙",
+    "유해·위험작업의취업제한에관한규칙": "유해·위험작업의취업제한에관한규칙",
+}
+
+
+def resolve_kosha_api_url() -> str:
+    """
+    secrets.toml의 KOSHA_API_URL을 실제 스마트검색 엔드포인트로 정규화합니다.
+    - 미설정 또는 옛 잘못된 주소(koshaGuide/getKoshaGuideList) → DEFAULT_KOSHA_API_URL 사용
+    - Base URL(.../B552468/srch)만 적혀 있으면 '/smartSearch' 자동 보정
+    """
+    raw_url = get_secret("KOSHA_API_URL").rstrip("/")
+    if not raw_url or "여기에_" in raw_url or "koshaGuide/getKoshaGuideList" in raw_url:
+        return DEFAULT_KOSHA_API_URL
+    if raw_url.endswith("/B552468/srch"):
+        return f"{raw_url}/smartSearch"
+    return raw_url
+
+
+def _strip_html_tags(text_val: str) -> str:
+    """API 응답의 강조 태그(<em class='smart'>, <b> 등)를 제거해 깔끔한 한 줄 텍스트로 정리합니다."""
+    if not text_val:
+        return ""
+    if "<" in text_val and ">" in text_val:
+        return re.sub(r"\s+", " ", BeautifulSoup(text_val, "html.parser").get_text(" ", strip=True)).strip()
+    return re.sub(r"\s+", " ", text_val).strip()
+
+
+def _clean_kosha_body_text(text_val: str) -> str:
+    """KOSHA 본문 텍스트에서 강조 태그만 제거하고 줄바꿈은 보존해 앱 안에서 읽기 좋게 정리합니다."""
+    if not text_val:
+        return ""
+    cleaned = re.sub(r"(?i)<br\s*/?>", "\n", text_val)
+    if "<" in cleaned and ">" in cleaned:
+        cleaned = BeautifulSoup(cleaned, "html.parser").get_text("", strip=False)
+    lines = [re.sub(r"[ \t]+", " ", ln).strip() for ln in cleaned.splitlines()]
+    # 빈 줄이 3줄 이상 연속되지 않게 정리
+    compact_lines: List[str] = []
+    for ln in lines:
+        if not ln:
+            if compact_lines and compact_lines[-1] != "":
+                compact_lines.append("")
+        else:
+            compact_lines.append(ln)
+    return "\n".join(compact_lines).strip()
+
+
+def _encode_law_go_kr_url(path: str) -> str:
+    """국가법령정보센터 한글 경로를 Streamlit LinkColumn에서 깨지지 않도록 안전하게 URL 인코딩합니다."""
+    normalized_path = path if path.startswith("/") else f"/{path}"
+    return f"https://www.law.go.kr{quote(normalized_path, safe='/:(),')}"
+
+
+def _find_direct_web_url_in_entry(entry: Dict[str, Any]) -> str:
+    """KOSHA API 응답 항목(dict) 안에 http:// 또는 https://로 시작하는 실제 웹 URL 필드가 있는지 우선 탐색합니다."""
+    priority_keys = ("filepath", "url", "link", "detailUrl", "atchFileUrl", "fileUrl", "webUrl")
+    for k in priority_keys:
+        val = str(entry.get(k) or "").strip()
+        if val.startswith("http://") or val.startswith("https://"):
+            return val
+    # 우선 키에 없다면 나머지 문자열 필드에서도 실제 웹 URL 탐색
+    for k, v in entry.items():
+        if k in priority_keys:
+            continue
+        if isinstance(v, str):
+            val = v.strip()
+            if val.startswith("http://") or val.startswith("https://"):
+                return val
+    return ""
+
+
+def _build_kosha_item_link(
+    entry: Dict[str, Any],
+    raw_cat: str,
+    category: str,
+    title: str,
+    body_text: str,
+    real_guide_code: str,
+) -> str:
+    """
+    KOSHA 스마트검색 응답 항목에 대한 정확한 공식 원문 링크를 생성합니다.
+    1) 응답 내 http(s):// 실제 URL 우선 사용
+    2) 법령 항목 → 국가법령정보센터 공식 한글 주소 (별표·서식 / 조문 / 일반 법령)
+    3) 고시·훈령·예규 → 국가법령정보센터 행정규칙 주소
+    4) KOSHA GUIDE / 미디어 → 내부코드(KOSHA01_...) 절대 미사용, 실제 지침번호·제목 검색 또는 스마트검색 포털
+    """
+    # 1) API 응답 내 실제 http(s) URL이 있으면 최우선 사용
+    direct_url = _find_direct_web_url_in_entry(entry)
+    if direct_url:
+        return direct_url
+
+    # 2) 법령 항목 판별 (카테고리 코드 1,2,3,4,8,9,11 또는 법령명 매칭)
+    cat_compact = re.sub(r"\s+", "", category)
+    law_slug = KOSHA_LAW_SLUG_BY_CODE.get(raw_cat) or KOSHA_LAW_SLUG_ALIASES.get(cat_compact, "")
+    if law_slug:
+        # (a) 별표 또는 서식 번호 추출: [별표 24], 별표 13의2, [서식 55] 등
+        annex_match = re.search(r"(별표|서식)\s*(\d+(?:\s*의\s*\d+)?)", title)
+        if annex_match:
+            annex_kind = annex_match.group(1)
+            annex_num = re.sub(r"\s+", "", annex_match.group(2))
+            return _encode_law_go_kr_url(f"/법령별표서식/({law_slug},{annex_kind}{annex_num})")
+
+        # (b) 조문 번호 추출: 제561조, 제427조의2 등
+        article_match = re.search(r"(제\s*\d+\s*조(?:\s*의\s*\d+)?)", title)
+        if article_match:
+            article_no = re.sub(r"\s+", "", article_match.group(1))
+            return _encode_law_go_kr_url(f"/법령/{law_slug}/{article_no}")
+
+        # (c) 일반 법령 항목
+        return _encode_law_go_kr_url(f"/법령/{law_slug}")
+
+    # 3) 고시·훈령·예규(행정규칙) 항목 (카테고리 코드 5)
+    if raw_cat == "5" or any(k in category for k in ("고시", "훈령", "예규", "행정규칙")):
+        # 제목에 조문/별표 꼬리표가 붙어 있으면 행정규칙 본명만 깔끔히 분리
+        rule_name = re.split(r"\s*(?:\[(?:별표|서식)|제\s*\d+\s*조)", title)[0].strip()
+        rule_slug = re.sub(r"\s+", "", rule_name or title)
+        if rule_slug:
+            return _encode_law_go_kr_url(f"/행정규칙/{rule_slug}")
+        return "https://www.law.go.kr/"
+
+    # 4) KOSHA GUIDE(7) 또는 미디어(6) 및 기타: 폐지된 구형 URL 대신 신규 산업안전포털 공식 경로 사용
+    if real_guide_code or raw_cat == "7" or "kosha guide" in category.lower() or "기술지침" in category:
+        return KOSHA_PORTAL_GUIDE_URL
+
+    # 미디어 자료 및 기타 항목은 안전보건공단 공식 스마트검색 포털로 연결
+    return "https://smartsearch.kosha.or.kr/"
+
+
+def _find_candidate_dict_lists(obj: Any, depth: int = 0) -> List[Dict[str, Any]]:
+    """
+    공공데이터포털 / KOSHA smartSearch JSON·XML 응답 구조에서
+    실제 검색 결과 레코드(dict 목록)를 추출합니다. 결과가 1건(dict)인 경우도 정상 처리합니다.
+    """
+    if depth > 5 or obj is None:
+        return []
+    if isinstance(obj, list):
+        return [x for x in obj if isinstance(x, dict)]
+    if isinstance(obj, dict):
+        # 1) 표준 공공데이터포털 경로 우선 확인 (response.body.items.item)
+        if "response" in obj and isinstance(obj["response"], dict):
+            body = obj["response"].get("body")
+            if isinstance(body, dict):
+                items_node = body.get("items")
+                if isinstance(items_node, dict) and "item" in items_node:
+                    return [x for x in ensure_list(items_node.get("item")) if isinstance(x, dict)]
+                if isinstance(items_node, list):
+                    return [x for x in items_node if isinstance(x, dict)]
+
+        # 2) 단일 결과 레코드 dict 자체인 경우 (1건만 반환될 때)
+        if any(k in obj for k in ("doc_id", "title", "content", "highlight_content", "filepath", "guideNm")):
+            return [obj]
+
+        for key in ("item", "items", "list", "data", "result", "results", "docs", "records", "rows", "smartSearch"):
+            if key in obj:
+                found = _find_candidate_dict_lists(obj[key], depth + 1)
+                if found:
+                    return found
+        for key in ("response", "body"):
+            if key in obj:
+                found = _find_candidate_dict_lists(obj[key], depth + 1)
+                if found:
+                    return found
+    return []
+
+
+def _clean_kosha_guide_title(raw_title: str) -> str:
+    """
+    KOSHA GUIDE 제목에서 내부 관리번호 접두사(KOSHA07_...)와 끝의 지침번호 괄호((P-102-2023) 등)를
+    제거해 안전보건공단 기술지침 검색에 바로 쓸 수 있는 순수 지침명을 추출합니다.
+    """
+    text_val = _strip_html_tags(raw_title)
+    if not text_val:
+        return ""
+    # 1) 앞쪽 내부 관리번호 접두사 제거 (예: KOSHA07_12345_1, [KOSHA07_...])
+    text_val = re.sub(r"^(?:\[?\s*KOSHA\d+[_A-Za-z0-9-]*\s*\]?\s*[-:|/]?\s*)+", "", text_val, flags=re.IGNORECASE)
+    # 2) 끝쪽 지침번호 괄호/대괄호 제거 (예: (P-102-2023), [KOSHA GUIDE D-35-2020])
+    text_val = re.sub(
+        r"\s*[\(\[]\s*(?:KOSHA\s*(?:GUIDE|CODE)?\s*)?[A-Z]-\d{1,3}-\d{4}\s*[\)\]]\s*$",
+        "",
+        text_val,
+        flags=re.IGNORECASE,
+    )
+    # 3) 끝쪽 괄호 없는 지침번호 꼬리표 제거 (예: - P-102-2023)
+    text_val = re.sub(
+        r"\s*[-:|]?\s*(?:KOSHA\s*(?:GUIDE|CODE)?\s*)?[A-Z]-\d{1,3}-\d{4}\s*$",
+        "",
+        text_val,
+        flags=re.IGNORECASE,
+    )
+    # 4) 중간에 남은 내부 관리번호 토큰 제거
+    text_val = re.sub(r"\bKOSHA\d+_[A-Za-z0-9_-]+\b", "", text_val, flags=re.IGNORECASE)
+    return re.sub(r"\s+", " ", text_val).strip(" -:|/")
+
+
+def _build_kosha_guide_portal_link(entry: Dict[str, Any]) -> str:
+    """
+    KOSHA GUIDE 항목의 공식 원문 링크를 결정합니다.
+    1) API 응답 내 http:// 또는 https://로 시작하는 실제 파일/원문 링크가 있으면 최우선 사용 (폐지된 구형 경로 제외)
+    2) 없으면 안전보건공단 신규 산업안전포털 공식 기술지원규정(KOSHA GUIDE) 검색 페이지로 연결
+    """
+    direct_url = _find_direct_web_url_in_entry(entry)
+    if direct_url and "guidanceSearch.do" not in direct_url:
+        return direct_url
+    return KOSHA_PORTAL_GUIDE_URL
+
+
+def _extract_kosha_items_from_parsed(
+    parsed: Dict[str, Any],
+    keyword: str,
+    max_items: int = 10,
+    kosha_guide_only: bool = True,
+) -> Tuple[List[Dict[str, Any]], Optional[str]]:
+    """
+    KOSHA 스마트검색(smartSearch) 공식 응답 명세(response.header / response.body.items.item)에서
+    오류 코드를 점검하고 화면 출력용 항목 리스트를 추출합니다.
+    - kosha_guide_only=True이면 응답의 category가 '7'(KOSHA GUIDE) 또는 '기술지침'인 항목만 엄격 필터링합니다.
+    - 원문 보기 링크는 국가법령정보센터가 아니라 안전보건공단 기술지침 검색 페이지로 연결합니다.
+    """
+    header = (
+        parsed.get("response", {}).get("header")
+        if isinstance(parsed.get("response"), dict)
+        else parsed.get("header")
+    )
+    if isinstance(header, dict):
+        res_code = str(header.get("resultCode", "")).strip()
+        res_msg = str(header.get("resultMsg", "")).strip()
+        if res_code and res_code not in ("00", "0", "200", "NORMAL_SERVICE", "OK"):
+            return [], mask_sensitive_text(f"KOSHA API 응답 오류 (코드 {res_code}): {res_msg or '상세 메시지 없음'}")
+
+    top_code = str(parsed.get("resultCode") or parsed.get("errorCode") or "").strip()
+    if top_code and top_code not in ("00", "0", "200", "NORMAL_SERVICE", "OK"):
+        top_msg = str(parsed.get("resultMsg") or parsed.get("errorMsg") or parsed.get("message") or "").strip()
+        return [], mask_sensitive_text(f"KOSHA API 응답 오류 (코드 {top_code}): {top_msg or '상세 메시지 없음'}")
+
+    raw_records = _find_candidate_dict_lists(parsed)
+    items_out: List[Dict[str, Any]] = []
+
+    for idx, entry in enumerate(raw_records, start=1):
+        if len(items_out) >= max_items:
+            break
+
+        raw_cat = str(
+            entry.get("category")
+            or entry.get("categoryNm")
+            or entry.get("categoryName")
+            or entry.get("gubun")
+            or ""
+        ).strip()
+        category = KOSHA_CATEGORY_LABELS.get(raw_cat, raw_cat or "KOSHA GUIDE")
+
+        # 2중 방어: 법령(1~5, 8~9, 11)이나 미디어(6)가 섞여 들어오지 않도록 KOSHA GUIDE만 필터링
+        if kosha_guide_only:
+            is_guide = (
+                raw_cat == KOSHA_GUIDE_CATEGORY_CODE
+                or "kosha guide" in category.lower()
+                or "기술지침" in category
+                or (not raw_cat)
+            )
+            if not is_guide:
+                continue
+
+        raw_title = _strip_html_tags(
+            str(
+                entry.get("title")
+                or entry.get("sj")
+                or entry.get("guideNm")
+                or entry.get("docTitle")
+                or entry.get("지침명")
+                or ""
+            )
+        )
+        rev_dt_raw = str(
+            entry.get("revDt")
+            or entry.get("enactDt")
+            or entry.get("enfYd")
+            or entry.get("regDt")
+            or entry.get("updDt")
+            or entry.get("개정일자")
+            or ""
+        ).strip()
+        rev_dt = format_yyyymmdd(rev_dt_raw) if rev_dt_raw else "확인불가"
+
+        body_raw = str(
+            entry.get("content")
+            or entry.get("highlight_content")
+            or entry.get("cn")
+            or entry.get("summary")
+            or entry.get("text")
+            or entry.get("내용")
+            or ""
+        )
+        body_full = _clean_kosha_body_text(body_raw)
+        highlight_clean = _clean_kosha_body_text(str(entry.get("highlight_content") or ""))
+        if not body_full and highlight_clean:
+            body_full = highlight_clean
+
+        kw_field = _strip_html_tags(str(entry.get("keyword") or ""))
+
+        if not raw_title and not body_full:
+            continue
+        if not raw_title:
+            one_line = _strip_html_tags(body_full)
+            raw_title = one_line[:80] + ("..." if len(one_line) > 80 else "")
+
+        # 공식 KOSHA GUIDE 지침코드(예: P-102-2023) 및 순수 지침명 추출 (제목·본문·ID 모두 탐색)
+        doc_id_raw = str(entry.get("doc_id") or entry.get("guideNo") or entry.get("koshaGuideNo") or "")
+        code_match = re.search(r"\b([A-Z]-\d{1,3}-\d{4})\b", f"{raw_title} {doc_id_raw} {body_full}")
+        real_guide_code = code_match.group(1) if code_match else ""
+        pure_title = _clean_kosha_guide_title(raw_title) or raw_title
+
+        # 지침번호에서 연도 추출 가능하고 날짜가 비어 있으면 보완 표시
+        if rev_dt == "확인불가" and real_guide_code:
+            rev_dt = f"{real_guide_code.split('-')[-1]}년 제·개정"
+
+        display_no = real_guide_code or "포털 지침명 검색"
+
+        # 원문 보기 링크: API 응답 내 실제 http(s) URL 우선, 없으면 신규 산업안전포털 KOSHA GUIDE 검색 페이지
+        if kosha_guide_only or raw_cat == KOSHA_GUIDE_CATEGORY_CODE:
+            link = _build_kosha_guide_portal_link(entry)
+        else:
+            link = _build_kosha_item_link(
+                entry=entry,
+                raw_cat=raw_cat,
+                category=category,
+                title=pure_title,
+                body_text=body_full,
+                real_guide_code=real_guide_code,
+            )
+
+        # AI 요약·폴백 출력용 전체 텍스트 정리
+        excerpt_lines = [
+            f"- **KOSHA GUIDE 지침코드:** `{real_guide_code or '본문/포털 확인'}`",
+            f"- **지침명:** {pure_title}",
+        ]
+        if body_full:
+            excerpt_lines.append(f"\n**본문 전체 내용**\n\n{body_full}")
+        else:
+            excerpt_lines.append("\n상세 본문 텍스트 미제공 — 신규 산업안전포털에서 지침명을 붙여넣어 원문(PDF)을 확인하세요.")
+        if kw_field:
+            excerpt_lines.append(f"\n---\n- **연관 키워드:** {kw_field}")
+
+        items_out.append(
+            {
+                "id": f"kosha_guide_{idx}_{real_guide_code or idx}",
+                "source": "KOSHA GUIDE (공공API)",
+                "title": pure_title,
+                "category": "KOSHA GUIDE",
+                "effective_date": rev_dt,
+                "promulgation_info": display_no,
+                "rev_type": "안전보건기술지침",
+                "excerpt": "\n".join(excerpt_lines),
+                "link": link,
+                "is_kosha_guide": True,
+                "guide_code": real_guide_code,
+                "pure_title": pure_title,
+                "body_full": body_full,
+                "related_keywords": kw_field,
+                "matched_annexes": [],
+                "all_annexes": [],
+            }
+        )
+
+    return items_out, None
+
+
+def _call_kosha_smart_search(
+    keyword: str,
+    max_items: int = 10,
+    category: str = KOSHA_GUIDE_CATEGORY_CODE,
+    progress_callback=None,
+) -> Tuple[List[Dict[str, Any]], List[str], List[str], List[Dict[str, Any]]]:
+    """
+    공공데이터포털 한국산업안전보건공단 안전보건법령 스마트검색 API를 공식 가이드 명세에 100% 맞춰 호출합니다.
+    - 필수 파라미터: serviceKey(Decoding 정규화), pageNo(>=1), numOfRows, searchValue, category(기본값 "7": KOSHA GUIDE 전용!)
+    - 빈 값 파라미터는 요청에서 제외하고, serviceKey가 2중 인코딩(%25...)되지 않도록 처리합니다.
+    - 0건이거나 오류 발생 시 디버그 정보(마스킹된 URL/파라미터, HTTP 상태코드, 응답 원문 500자)를 기록합니다.
+    """
+    api_key = get_secret("DATA_GO_KR_API_KEY")
+    kosha_api_url = resolve_kosha_api_url()
+    search_param = get_secret("KOSHA_SEARCH_PARAM", DEFAULT_KOSHA_SEARCH_PARAM) or DEFAULT_KOSHA_SEARCH_PARAM
+    effective_category = str(category if category not in (None, "") else KOSHA_GUIDE_CATEGORY_CODE).strip()
+
+    items_out: List[Dict[str, Any]] = []
+    logs: List[str] = []
+    errors: List[str] = []
+    debug_records: List[Dict[str, Any]] = []
+
+    if not api_key or "여기에_" in api_key:
+        logs.append("ℹ️ `DATA_GO_KR_API_KEY` 미설정 → 안전보건공단 공개 검색 보조 시도")
+        return items_out, logs, errors, debug_records
+
+    if progress_callback:
+        cat_label = KOSHA_CATEGORY_LABELS.get(effective_category, effective_category)
+        progress_callback(f"📘 공공데이터포털 KOSHA GUIDE 조회 중 (category={effective_category} · {cat_label}): '{keyword}'")
+
+    # Decoding 키로 정규화: requests가 1회만 URL-encode하므로 이중 인코딩(%25...) 원천 차단
+    decoded_key = unquote(api_key.strip())
+    req_params = clean_request_params(
+        {
+            "serviceKey": decoded_key,
+            "pageNo": 1,
+            "numOfRows": max_items,
+            search_param: keyword.strip(),
+            "category": effective_category,
+        }
+    )
+
+    resp, status_code, raw_text, http_err, final_url = http_get_safe_with_debug(
+        kosha_api_url,
+        params=req_params,
+    )
+
+    if http_err or resp is None:
+        err_txt = f"공공데이터포털 KOSHA Guide API 호출 실패: {http_err}"
+        errors.append(err_txt)
+        logs.append(f"❌ {err_txt}")
+        debug_records.append(
+            build_debug_record(
+                api_name=f"공공데이터포털 KOSHA GUIDE (category={effective_category})",
+                url=final_url,
+                params=req_params,
+                status_code=status_code,
+                response_text=raw_text,
+                note=err_txt,
+            )
+        )
+        return items_out, logs, errors, debug_records
+
+    parsed, parse_err = safe_parse_json_or_xml(resp)
+    if parse_err or not parsed:
+        err_txt = f"공공데이터포털 KOSHA Guide API 파싱 실패: {mask_sensitive_text(parse_err or '응답 파싱 실패')}"
+        errors.append(err_txt)
+        logs.append(f"⚠️ {err_txt}")
+        debug_records.append(
+            build_debug_record(
+                api_name=f"공공데이터포털 KOSHA GUIDE (category={effective_category})",
+                url=final_url,
+                params=req_params,
+                status_code=status_code,
+                response_text=raw_text,
+                note=err_txt,
+            )
+        )
+        return items_out, logs, errors, debug_records
+
+    extracted, api_err = _extract_kosha_items_from_parsed(
+        parsed,
+        keyword=keyword,
+        max_items=max_items,
+        kosha_guide_only=(effective_category == KOSHA_GUIDE_CATEGORY_CODE),
+    )
+    if api_err:
+        safe_api_err = mask_sensitive_text(api_err)
+        errors.append(safe_api_err)
+        logs.append(f"⚠️ {safe_api_err}")
+        debug_records.append(
+            build_debug_record(
+                api_name=f"공공데이터포털 KOSHA GUIDE (category={effective_category})",
+                url=final_url,
+                params=req_params,
+                status_code=status_code,
+                response_text=raw_text,
+                note=safe_api_err,
+            )
+        )
+        return items_out, logs, errors, debug_records
+
+    items_out = extracted
+    logs.append(f"✅ 공공데이터포털 KOSHA GUIDE API('{keyword}', category={effective_category}): {len(items_out)}건 조회")
+
+    if len(items_out) == 0:
+        debug_records.append(
+            build_debug_record(
+                api_name=f"공공데이터포털 KOSHA GUIDE (category={effective_category})",
+                url=final_url,
+                params=req_params,
+                status_code=status_code,
+                response_text=raw_text,
+                note=f"정상 응답(HTTP {status_code})이지만 KOSHA GUIDE 검색 결과 0건",
+            )
+        )
+
+    return items_out, logs, errors, debug_records
+
+
+def module2_search_kosha_guides(
+    chemical_name: str,
+    process_overview: str,
+    progress_callback=None,
+) -> Tuple[str, List[str]]:
+    """
+    [2단계 모듈] 공공데이터포털 KOSHA 스마트검색 API를 우선 호출하여
+    KOSHA Guide 및 안전보건 자료를 수집하고, 결과가 없을 경우 안전보건공단 공개 검색을 보조 시도합니다.
+    """
+    logs: List[str] = []
+    chem_main = re.split(r"[\s,(/]+", chemical_name.strip())[0] if chemical_name.strip() else "화학"
+    search_terms = [chem_main, "공정안전", "화재폭발"]
+    search_terms = list(dict.fromkeys([t for t in search_terms if len(t) >= 2]))[:3]
+
+    collected_guides: List[str] = ["=== [2단계: KOSHA Guide 공공데이터 수집 원문] ==="]
+    found_any = False
+    seen_titles = set()
+
+    # [방법 1] 공공데이터포털 KOSHA 스마트검색 API — KOSHA GUIDE 전용 카테고리(category=7)만 조회
+    for term in search_terms:
+        api_items, api_logs, _, _ = _call_kosha_smart_search(
+            keyword=term,
+            max_items=5,
+            category=KOSHA_GUIDE_CATEGORY_CODE,
+            progress_callback=(
+                (lambda msg, t=term: progress_callback(f"📘 [2/3 단계] KOSHA GUIDE(category=7) 조회 중: '{t}'"))
+                if progress_callback
+                else None
+            ),
+        )
+        logs.extend(api_logs)
+        for item in api_items:
+            dedup = (item["promulgation_info"], item["title"])
+            if dedup in seen_titles:
+                continue
+            seen_titles.add(dedup)
+            collected_guides.append(
+                f"- [{item['promulgation_info']}] {item['title']} (구분: {item['category']} / 일자: {item['effective_date']})\n"
+                f"  원문 요약: {item['excerpt'][:400]}"
+            )
+            found_any = True
+
+    if not found_any:
+        collected_guides.append(
+            "- 매칭 결과 없음: [국가법령정보센터 직접 검색 요망] "
+            f"(공공데이터포털 KOSHA Guide API 응답 없음 — 신규 산업안전포털 {KOSHA_PORTAL_GUIDE_URL} 에서 직접 확인)"
+        )
+
+    return "\n".join(collected_guides), logs
+
+
+# ------------------------------------------------------------------------------
+# [블록 9] 3단계 모듈: Gemini API 기반 개정 분석 및 대비표 생성 + 429/503 재시도
+# 비유: 앞선 1·2단계 조사관들이 가져온 '공식 서류 뭉치'만 책상 위에 올려놓고,
+#       "이 서류에 적힌 내용만 표로 깔끔하게 정리해! 서류에 없는 숫자는 절대 쓰지 마!"라고
+#       엄격히 지시하는 AI 서기입니다. 통화 중(429/503)이면 잠시 쉬었다 다시 연결합니다.
+# ------------------------------------------------------------------------------
+STRICT_SCRIBE_SYSTEM_INSTRUCTION = """너는 제공된 [공공데이터 원문] 안에서만 정보를 가공하는 서기다. 최근 3년 이내 개정 사항을 포함하여 ① 3법 수직 법령 교차 검토표, ② KOSHA Guide 핵심 수치, ③ [구법 vs 신법] 핵심 변경 비교표를 마크다운으로 작성하라.
+
+[할루시네이션(거짓 정보) 원천 차단 절대 규칙]
+1. 반드시 사용자가 전달한 [공공데이터 원문] 텍스트 안에 실제로 존재하는 정보(법령명, 시행일자, 제개정구분, 조항 번호, 수치, KOSHA Guide 번호 및 내용)만 사용하여 보고서를 작성하라.
+2. [공공데이터 원문]에 존재하지 않는 규정량, 인화점, 노출기준(TWA, STEL), 법 조항 번호(조·항·호), KOSHA Guide 번호, 개정 시행일은 너의 사전 지식으로 절대 임의로 덧붙이거나 지어내지 마라.
+3. 공공 API 응답이 없거나 원문에서 해당 항목이 확인되지 않는 모든 칸에는 반드시 정확히 "[국가법령정보센터 직접 검색 요망]"이라고 표기하라.
+4. 보고서는 현장 스마트폰에서 한눈에 보기 쉽게 간결한 마크다운 표와 불릿 포인트로 구성하라."""
+
+
+def is_retryable_gemini_error(err: Exception) -> Tuple[bool, str]:
+    """Gemini API 오류가 일시적 장애(429, 503 등)여서 재시도할 가치가 있는지 판별합니다."""
+    err_msg = str(err).lower()
+    if google_exceptions is not None:
+        if isinstance(err, google_exceptions.ResourceExhausted):
+            return True, "API 요청 한도 초과(429 Too Many Requests)"
+        if isinstance(err, google_exceptions.ServiceUnavailable):
+            return True, "AI 서버 일시 과부하(503 Service Unavailable)"
+        if isinstance(err, google_exceptions.DeadlineExceeded):
+            return True, "응답 대기 시간 초과(504 Deadline Exceeded)"
+        if isinstance(err, google_exceptions.InternalServerError):
+            return True, "AI 서버 내부 일시 오류(500 Internal Server Error)"
+
+    if any(k in err_msg for k in ("429", "resource exhausted", "too many requests", "quota")):
+        return True, "API 요청 한도 초과(429)"
+    if any(k in err_msg for k in ("503", "service unavailable", "overloaded")):
+        return True, "AI 서버 일시 혼잡(503)"
+    if any(k in err_msg for k in ("504", "deadline", "timeout")):
+        return True, "네트워크 응답 지연(Timeout)"
+    if "500" in err_msg or "internal" in err_msg:
+        return True, "AI 서버 일시 오류(500)"
+    return False, str(err)
+
+
+def module3_generate_grounded_report(
+    client_name: str,
+    review_date: str,
+    chemical_name: str,
+    handling_volume: str,
+    process_overview: str,
+    raw_public_data: str,
+    model_name: str,
+    max_retries: int = 4,
+    base_delay: float = 2.5,
+) -> str:
+    """
+    [3단계 모듈] 1·2단계에서 수집한 공공데이터 원문만 Gemini API에 주입하여
+    할루시네이션이 차단된 마크다운 보고서를 생성합니다. (429/503 지수 백오프 재시도 포함)
+    """
+    api_key = get_secret("GEMINI_API_KEY")
+    genai.configure(api_key=api_key)
+
+    model = genai.GenerativeModel(
+        model_name=model_name,
+        system_instruction=STRICT_SCRIBE_SYSTEM_INSTRUCTION,
+        generation_config={
+            "temperature": 0.0,  # 창의성 0: 원문 복사·정리 정확도를 극대화
+            "top_p": 0.85,
+        },
+    )
+
+    user_prompt = f"""아래 [현장 검토 조건]과 [공공데이터 원문]만을 근거로 마크다운 보고서를 작성하세요.
+※ 경고: [공공데이터 원문]에 없는 수치(규정량, 인화점, TWA/STEL 등), 조항 번호, KOSHA Guide 번호는 절대 추측하거나 추가하지 말고, 반드시 "[국가법령정보센터 직접 검색 요망]"으로 표기하세요.
+
+[현장 검토 조건]
+- 검토 일자: {review_date}
+- 고객사명: {client_name}
+- 화학물질명(CAS No): {chemical_name}
+- 일일/보유 취급량: {handling_volume}
+- 공정 개요: {process_overview}
+
+[공공데이터 원문]
+{raw_public_data}
+
+[필수 출력 구성]
+1. ① 3법 수직 법령 교차 검토표 (산업안전보건법 / 화학물질관리법 / 위험물안전관리법 — 법·시행령·시행규칙·고시별 확인된 조항·인허가·설비기준·규정량·노출기준)
+2. ② KOSHA Guide 핵심 수치 및 기술 권고사항
+3. ③ [구법 vs 신법] 핵심 변경 비교표 (최근 3년 이내 개정 여부, 시행일자, 구법 vs 신법 핵심 변경 내용)
+4. ④ 현장 지도사 확인 메모 (원문에서 미확인되어 직접 교차 확인이 필요한 항목 요약)
+"""
+
+    status_box = st.empty()
+    last_err: Optional[Exception] = None
+
+    for attempt in range(max_retries + 1):
+        try:
+            if attempt == 0:
+                status_box.info("✍️ [3/3 단계] AI 서기가 수집된 공공데이터 원문만 바탕으로 보고서를 작성 중입니다...")
+            else:
+                status_box.info(f"🔄 AI 서버 재연결 시도 중... ({attempt}/{max_retries}회차)")
+
+            response = model.generate_content(user_prompt)
+            report_text = getattr(response, "text", None)
+            if not report_text or not report_text.strip():
+                raise ValueError("Gemini API가 빈 응답을 반환했습니다.")
+
+            status_box.empty()
+            return report_text.strip()
+
+        except Exception as err:
+            last_err = err
+            retryable, reason = is_retryable_gemini_error(err)
+
+            if retryable and attempt < max_retries:
+                # 지수 백오프 + 랜덤 지터: 2.5초 -> 5초 -> 10초 -> 20초 (+0.5~1.5초)
+                wait_sec = base_delay * (2 ** attempt) + random.uniform(0.5, 1.5)
+                status_box.warning(
+                    f"⚠️ {reason} 발생! 약 {wait_sec:.1f}초 후 자동 재시도합니다... ({attempt + 1}/{max_retries})"
+                )
+                time.sleep(wait_sec)
+                continue
+
+            status_box.empty()
+            if not retryable:
+                raise RuntimeError(
+                    f"Gemini API 호출 오류(재시도 불가): {reason}\n"
+                    f"- GEMINI_API_KEY 및 모델명({model_name})을 확인해 주세요."
+                ) from err
+            break
+
+    raise RuntimeError(
+        f"AI 서버 혼잡(429/503 등)으로 총 {max_retries + 1}회 시도했으나 실패했습니다. "
+        f"잠시 후 다시 시도해 주세요. (마지막 오류: {last_err})"
+    ) from last_err
+
+
+# ------------------------------------------------------------------------------
+# [블록 9-1] 빠른 법령·지침 검색 전용 엔진 (AI 미호출 원문 즉시 조회 + 선택적 Gemini 요약)
+# 비유: 현장 정보를 길게 적지 않고 키워드 1개만 입력했을 때, AI 토큰을 쓰지 않고
+#       국가법령정보센터와 KOSHA 도서관 책장만 먼저 훑어 실제 원문 목록을 보여주는 '빠른 색인기'입니다.
+# ------------------------------------------------------------------------------
+TARGET_LAW_FAMILIES = ("산업안전보건", "화학물질관리", "위험물안전관리", "중대재해")
+
+
+def _law_hierarchy_rank(title: str) -> int:
+    """법률 → 시행령 → 시행규칙 → 기타 규칙 순으로 보기 좋게 정렬하는 우선순위 계산기입니다."""
+    if "시행규칙" in title:
+        return 2
+    if "시행령" in title:
+        return 1
+    if "규칙" in title:
+        return 3
+    return 0
+
+
+def _build_law_web_link(api_target: str, mst_id: str, title: str, detail_link: str = "") -> str:
+    """스마트폰 브라우저에서 바로 열 수 있는 국가법령정보센터 공식 원문 링크를 만듭니다."""
+    if mst_id:
+        if api_target == "law":
+            return f"https://www.law.go.kr/LSW/lsInfoP.do?lsiSeq={mst_id}"
+        return f"https://www.law.go.kr/LSW/admRulLsInfoP.do?admRulSeq={mst_id}"
+    if detail_link:
+        if detail_link.startswith("http"):
+            return detail_link
+        return f"https://www.law.go.kr{detail_link}"
+    folder = "법령" if api_target == "law" else "행정규칙"
+    return f"https://www.law.go.kr/{folder}/{quote(title)}"
+
+
+def _extract_law_list_or_error(
+    parsed: Dict[str, Any],
+    api_target: str,
+) -> Tuple[List[Dict[str, Any]], int, Optional[str]]:
+    """
+    국가법령정보센터 JSON/XML 응답에서 법령 목록을 추출합니다.
+    - resultCode가 "00"(또는 "0")이거나 resultMsg가 "success"(대소문자 무시)면 정상 응답으로 처리합니다.
+    - totalCnt가 "0"이거나 law/admrul 키가 없으면 오류가 아니라 검색 결과 0건으로 처리합니다.
+    - 결과가 1건(dict)이든 여러 건(list)이든 항상 리스트([dict, ...])로 통일합니다.
+    - 진짜 실패 코드/메시지이거나 LawSearch/AdmRulSearch 루트 자체가 없을 때만 오류를 반환합니다.
+    """
+    expected_root = "LawSearch" if api_target == "law" else "AdmRulSearch"
+    item_key = "law" if api_target == "law" else "admrul"
+
+    # 정상 루트 키 존재 여부 검증 (대소문자 차이 방어)
+    root = None
+    for k, v in parsed.items():
+        if str(k).lower() == expected_root.lower() and isinstance(v, dict):
+            root = v
+            break
+
+    if root is None:
+        flat_msg = re.sub(r"\s+", " ", str(parsed))[:220]
+        return (
+            [],
+            0,
+            mask_sensitive_text(
+                f"국가법령정보센터 비정상 응답('{expected_root}' 구조 없음 — OC 미승인·오류·IP 차단 확인 필요): {flat_msg}"
+            ),
+        )
+
+    # 1) 명시적 에러 필드(errMsg, errorMsg, error) 확인
+    for err_key in ("errMsg", "errorMsg", "error"):
+        if root.get(err_key):
+            return [], 0, mask_sensitive_text(f"국가법령정보센터 오류 응답: {root.get(err_key)}")
+
+    # 2) resultCode / resultMsg 정상 여부 판별 ("00", "0" 또는 "success"는 정상!)
+    res_code = str(root.get("resultCode", "")).strip()
+    res_msg = str(root.get("resultMsg", "")).strip()
+    ok_codes = {"00", "0", "200"}
+    ok_msgs = {"success", "ok", "normal", "normal_service", "정상"}
+
+    if res_code and res_code not in ok_codes:
+        return [], 0, mask_sensitive_text(
+            f"국가법령정보센터 오류 응답 (코드 {res_code}): {res_msg or '상세 메시지 없음'}"
+        )
+    if res_msg and res_msg.lower() not in ok_msgs:
+        return [], 0, mask_sensitive_text(f"국가법령정보센터 오류 응답: {res_msg}")
+
+    # 3) totalCnt 및 목록 안전 파싱 (0건은 오류 아님, 1건 dict / 다건 list 모두 list 통일)
+    raw_val = root.get(item_key)
+    items = [x for x in ensure_list(raw_val) if isinstance(x, dict)]
+
+    total_cnt_raw = root.get("totalCnt", len(items))
+    try:
+        total_cnt = int(str(total_cnt_raw).strip())
+    except ValueError:
+        total_cnt = len(items)
+
+    if total_cnt == 0 or not items:
+        return [], 0, None
+
+    return items, total_cnt, None
+
+
+def _normalize_law_file_url(raw_link: Any) -> str:
+    """국가법령정보센터 별표·서식 상대경로(/LSW/flDownload.do?...)를 즉시 클릭 가능한 전체 URL로 보정합니다."""
+    link = str(raw_link or "").strip()
+    if not link:
+        return ""
+    if link.startswith("http://") or link.startswith("https://"):
+        return link
+    if link.startswith("/"):
+        return f"https://www.law.go.kr{link}"
+    return f"https://www.law.go.kr/{link}"
+
+
+def _flatten_annex_content(raw_content: Any) -> str:
+    """별표내용이 문자열·중첩 리스트·딕셔너리 어떤 형태로 오든 줄바꿈을 보존해 읽기 좋은 텍스트로 평탄화합니다."""
+    if raw_content is None:
+        return ""
+    if isinstance(raw_content, str):
+        return _clean_kosha_body_text(raw_content)
+    if isinstance(raw_content, list):
+        parts = [_flatten_annex_content(x) for x in raw_content]
+        return "\n".join([p for p in parts if p])
+    if isinstance(raw_content, dict):
+        parts = [_flatten_annex_content(v) for v in raw_content.values()]
+        return "\n".join([p for p in parts if p])
+    return str(raw_content).strip()
+
+
+def _format_annex_number(raw_no: Any, branch_no: Any = "") -> str:
+    """'0012' → '12', 가지번호 '02' → '12의2' 형태로 별표·서식 번호를 깔끔하게 정리합니다."""
+    no_str = str(raw_no or "").strip()
+    branch_str = str(branch_no or "").strip()
+    if no_str.isdigit():
+        no_str = str(int(no_str))
+    if branch_str.isdigit():
+        branch_int = int(branch_str)
+        branch_str = str(branch_int) if branch_int > 0 else ""
+    if no_str and branch_str:
+        return f"{no_str}의{branch_str}"
+    return no_str
+
+
+def _extract_snippet_around_keyword(text_val: str, keywords: List[str], max_len: int = 320) -> str:
+    """본문 텍스트에서 검색 키워드가 처음 등장하는 위치 앞뒤로 핵심 구절을 발췌합니다."""
+    clean = re.sub(r"\s+", " ", text_val or "").strip()
+    if not clean:
+        return ""
+    lower_clean = clean.lower()
+    for kw in keywords:
+        if not kw:
+            continue
+        pos = lower_clean.find(kw.lower())
+        if pos != -1:
+            start = max(0, pos - 90)
+            end = min(len(clean), pos + max_len - 90)
+            prefix = "..." if start > 0 else ""
+            suffix = "..." if end < len(clean) else ""
+            return f"{prefix}{clean[start:end]}{suffix}"
+    return clean[:max_len] + ("..." if len(clean) > max_len else "")
+
+
+def _extract_annexes_from_law_detail(
+    detail_parsed: Dict[str, Any],
+    keywords: List[str],
+) -> Tuple[List[Dict[str, str]], List[Dict[str, str]]]:
+    """
+    lawService.do 응답(법령·행정규칙 본문) 내부의 `별표` → `별표단위`를 파싱합니다.
+    - 단일 항목(dict)과 복수 항목(list)을 모두 안전하게 처리합니다.
+    - 검색 키워드가 `별표제목(별표명)` 또는 `별표내용`에 일치하는 항목(matched_annexes)과
+      전체 별표·서식 목록(all_annexes)을 각각 반환합니다.
+    """
+    if not isinstance(detail_parsed, dict):
+        return [], []
+
+    # 법령(법령.별표) / 행정규칙(AdmRulService.별표 또는 행정규칙.별표) / 최상위(별표) 모두 탐색
+    container = (
+        detail_parsed.get("법령")
+        or detail_parsed.get("AdmRulService")
+        or detail_parsed.get("행정규칙")
+        or detail_parsed
+    )
+    if not isinstance(container, dict):
+        return [], []
+
+    annex_root = container.get("별표")
+    if not annex_root:
+        return [], []
+
+    if isinstance(annex_root, dict):
+        raw_units = ensure_list(annex_root.get("별표단위"))
+    else:
+        raw_units = ensure_list(annex_root)
+
+    matched_annexes: List[Dict[str, str]] = []
+    all_annexes: List[Dict[str, str]] = []
+    clean_keywords = [k.strip() for k in keywords if k and k.strip()]
+
+    for idx, unit in enumerate(raw_units, start=1):
+        if not isinstance(unit, dict):
+            continue
+        annex_type = str(unit.get("별표구분") or unit.get("별표종류") or "별표").strip()
+        annex_no = _format_annex_number(unit.get("별표번호"), unit.get("별표가지번호"))
+        raw_title = _strip_html_tags(str(unit.get("별표제목") or unit.get("별표명") or ""))
+        label_prefix = f"[{annex_type} {annex_no}]" if annex_no else f"[{annex_type}]"
+        title = raw_title or f"{annex_type} {annex_no or idx}"
+        full_label = f"{label_prefix} {title}" if raw_title else label_prefix
+
+        content_text = _flatten_annex_content(unit.get("별표내용"))
+        pdf_link = _normalize_law_file_url(unit.get("별표서식PDF파일링크"))
+        hwp_link = _normalize_law_file_url(unit.get("별표서식파일링크"))
+
+        annex_record = {
+            "label": full_label,
+            "type": annex_type,
+            "number": annex_no,
+            "title": title,
+            "pdf_link": pdf_link,
+            "hwp_link": hwp_link,
+            "snippet": "",
+        }
+        all_annexes.append(annex_record)
+
+        haystack = f"{title} {content_text}".lower()
+        if any(kw.lower() in haystack for kw in clean_keywords):
+            snippet = _extract_snippet_around_keyword(content_text, clean_keywords, max_len=300)
+            matched_item = dict(annex_record)
+            matched_item["snippet"] = (
+                snippet
+                if snippet
+                else "별표 제목에 키워드가 일치합니다. (이미지·표 형식 별표는 PDF/HWP 링크로 바로 확인하세요.)"
+            )
+            matched_annexes.append(matched_item)
+
+    return matched_annexes, all_annexes
+
+
+def _extract_annex_search_list_or_error(
+    parsed: Dict[str, Any],
+    api_target: str,
+) -> Tuple[List[Dict[str, Any]], int, Optional[str]]:
+    """
+    국가법령정보센터 별표·서식 전용 검색(target=licbyl, admbyl) 응답을 파싱합니다.
+    - 루트명(licBylSearch / admBylSearch)과 결과코드(00/success)를 안전하게 판별합니다.
+    - 1건(dict)과 다건(list), 0건 모두 안전하게 처리합니다.
+    """
+    expected_roots = (
+        ("licbylsearch", "lawbylsearch")
+        if api_target == "licbyl"
+        else ("admbylsearch", "admrulbylsearch")
+    )
+    item_keys = ("licbyl", "byl") if api_target == "licbyl" else ("admbyl", "byl")
+
+    root = None
+    for k, v in parsed.items():
+        if str(k).lower() in expected_roots and isinstance(v, dict):
+            root = v
+            break
+
+    if root is None:
+        flat_msg = re.sub(r"\s+", " ", str(parsed))[:220]
+        return (
+            [],
+            0,
+            mask_sensitive_text(f"별표·서식 전용 검색({api_target}) 비정상 응답 구조: {flat_msg}"),
+        )
+
+    for err_key in ("errMsg", "errorMsg", "error"):
+        if root.get(err_key):
+            return [], 0, mask_sensitive_text(f"별표·서식 전용 검색({api_target}) 오류: {root.get(err_key)}")
+
+    res_code = str(root.get("resultCode", "")).strip()
+    res_msg = str(root.get("resultMsg", "")).strip()
+    if res_code and res_code not in {"00", "0", "200"}:
+        return [], 0, mask_sensitive_text(
+            f"별표·서식 전용 검색({api_target}) 오류 (코드 {res_code}): {res_msg or '상세 메시지 없음'}"
+        )
+    if res_msg and res_msg.lower() not in {"success", "ok", "normal", "normal_service", "정상"}:
+        return [], 0, mask_sensitive_text(f"별표·서식 전용 검색({api_target}) 오류: {res_msg}")
+
+    raw_val = None
+    for ik in item_keys:
+        for rk, rv in root.items():
+            if str(rk).lower() == ik:
+                raw_val = rv
+                break
+        if raw_val is not None:
+            break
+
+    items = [x for x in ensure_list(raw_val) if isinstance(x, dict)]
+    total_cnt_raw = root.get("totalCnt", len(items))
+    try:
+        total_cnt = int(str(total_cnt_raw).strip())
+    except ValueError:
+        total_cnt = len(items)
+
+    if total_cnt == 0 or not items:
+        return [], 0, None
+    return items, total_cnt, None
+
+
+def quick_search_public_annexes(
+    keyword: str,
+    progress_callback=None,
+    max_items: int = 10,
+) -> Tuple[List[Dict[str, Any]], List[str], List[str], List[Dict[str, Any]]]:
+    """
+    [빠른 검색 - 국가법령정보센터 별표·서식 전용 검색 API (licbyl, admbyl)]
+    - target=licbyl (법령 별표·서식) / target=admbyl (행정규칙 별표·서식)으로 키워드를 직접 조회합니다.
+    - open.law.go.kr 신청 설정에서 '별표·서식' 미체크/미승인으로 실패하더라도 앱이 멈추지 않고
+      친절한 참고 메시지만 남깁니다.
+    """
+    oc_code = get_secret("LAW_API_OC")
+    items_out: List[Dict[str, Any]] = []
+    logs: List[str] = []
+    errors: List[str] = []
+    debug_records: List[Dict[str, Any]] = []
+    had_api_failure = False
+
+    if not oc_code or "여기에_" in oc_code:
+        logs.append("⚠️ LAW_API_OC 미설정 → 별표·서식 전용 검색(licbyl/admbyl) 생략")
+        return items_out, logs, errors, debug_records
+
+    seen_ids = set()
+    priority_entries: List[Dict[str, Any]] = []
+    other_entries: List[Dict[str, Any]] = []
+
+    for api_target, source_label in (("licbyl", "법령 별표·서식"), ("admbyl", "행정규칙 별표·서식")):
+        if progress_callback:
+            progress_callback(f"📎 국가법령정보센터 {source_label}({api_target}) 검색 중: '{keyword}'")
+
+        byl_params = clean_request_params(
+            {"OC": oc_code, "target": api_target, "type": "JSON", "query": keyword.strip(), "display": 20}
+        )
+        resp, status_code, raw_text, http_err, final_url = http_get_safe_with_debug(LAW_SEARCH_URL, params=byl_params)
+        if http_err or resp is None:
+            had_api_failure = True
+            logs.append(f"⚠️ {source_label}({api_target}) 호출 실패: {http_err}")
+            debug_records.append(build_debug_record(f"국가법령정보센터 ({source_label} {api_target})", final_url, byl_params, status_code, raw_text, str(http_err)))
+            continue
+
+        parsed, parse_err = safe_parse_json_or_xml(resp)
+        if parse_err or not parsed:
+            had_api_failure = True
+            logs.append(f"⚠️ {source_label}({api_target}) 파싱 실패: {mask_sensitive_text(parse_err)}")
+            debug_records.append(build_debug_record(f"국가법령정보센터 ({source_label} {api_target})", final_url, byl_params, status_code, raw_text, str(parse_err)))
+            continue
+
+        raw_list, _, struct_err = _extract_annex_search_list_or_error(parsed, api_target)
+        if struct_err:
+            had_api_failure = True
+            logs.append(f"⚠️ {struct_err}")
+            debug_records.append(build_debug_record(f"국가법령정보센터 ({source_label} {api_target})", final_url, byl_params, status_code, raw_text, struct_err))
+            continue
+
+        added_here = 0
+        for idx, entry in enumerate(raw_list, start=1):
+            byl_seq = str(entry.get("별표일련번호") or "").strip()
+            byl_name = _strip_html_tags(str(entry.get("별표명") or entry.get("별표제목") or ""))
+            rel_law_name = _strip_html_tags(str(entry.get("관련법령명") or entry.get("관련행정규칙명") or ""))
+            byl_type = str(entry.get("별표종류") or entry.get("별표구분") or "별표").strip()
+            byl_no = _format_annex_number(entry.get("별표번호"), entry.get("별표가지번호"))
+            if not byl_name and not rel_law_name:
+                continue
+
+            dedup_key = (api_target, byl_seq or f"{rel_law_name}_{byl_name}")
+            if dedup_key in seen_ids:
+                continue
+            seen_ids.add(dedup_key)
+
+            pdf_link = _normalize_law_file_url(entry.get("별표서식PDF파일링크"))
+            hwp_link = _normalize_law_file_url(entry.get("별표서식파일링크"))
+            detail_link = _normalize_law_file_url(entry.get("별표법령상세링크") or entry.get("별표행정규칙상세링크"))
+            rel_mst = str(entry.get("관련법령일련번호") or entry.get("관련행정규칙일련번호") or "").strip()
+            if not detail_link and rel_mst:
+                detail_link = _build_law_web_link("law" if api_target == "licbyl" else "admrul", rel_mst, rel_law_name or byl_name)
+
+            # 결과 테이블 '원문 링크'에는 PDF 우선 → HWP → 상세링크 순으로 연결
+            primary_link = pdf_link or hwp_link or detail_link or _build_law_web_link("law", "", rel_law_name or byl_name)
+
+            prom_date = format_yyyymmdd(entry.get("공포일자") or entry.get("발령일자") or entry.get("시행일자") or "")
+            prom_no = str(entry.get("공포번호") or entry.get("발령번호") or "").strip()
+            prom_info = f"제{prom_no}호 ({prom_date})" if prom_no else (byl_seq or prom_date)
+            cat_label = f"{byl_type} {byl_no}".strip() if byl_no else byl_type
+            display_title = f"[{rel_law_name}] {byl_name}" if (rel_law_name and rel_law_name not in byl_name) else (byl_name or rel_law_name)
+
+            link_badges = []
+            if pdf_link:
+                link_badges.append(f"📄 [PDF 보기]({pdf_link})")
+            if hwp_link:
+                link_badges.append(f"📝 [HWP 다운로드]({hwp_link})")
+            if detail_link:
+                link_badges.append(f"🔗 [관련 법령 원문]({detail_link})")
+
+            dept = str(entry.get("소관부처명") or "").strip()
+            excerpt_lines = [
+                f"- **관련 법령/규칙:** {rel_law_name or '미표기'}" + (f" (소관: {dept})" if dept else ""),
+                f"- **별표·서식 명칭:** {byl_name} ({cat_label})",
+                f"- **바로가기:** {' | '.join(link_badges) if link_badges else '제공된 파일 링크 없음'}",
+            ]
+
+            record: Dict[str, Any] = {
+                "id": f"{api_target}_{byl_seq or idx}",
+                "source": source_label,
+                "title": display_title,
+                "category": cat_label,
+                "effective_date": prom_date,
+                "promulgation_info": prom_info,
+                "rev_type": str(entry.get("제개정구분명") or "별표·서식").strip(),
+                "excerpt": "\n".join(excerpt_lines),
+                "link": primary_link,
+                "pdf_link": pdf_link,
+                "hwp_link": hwp_link,
+                "related_law_link": detail_link,
+                "api_target": api_target,
+                "mst_id": rel_mst,
+                "law_id": str(entry.get("관련법령ID") or entry.get("관련행정규칙ID") or "").strip(),
+                "byl_seq": byl_seq,
+                "matched_annexes": [],
+                "all_annexes": [],
+            }
+
+            if any(fam in f"{rel_law_name} {byl_name}" for fam in TARGET_LAW_FAMILIES):
+                priority_entries.append(record)
+            else:
+                other_entries.append(record)
+            added_here += 1
+
+        logs.append(f"✅ 국가법령정보센터 {source_label}({api_target}): {added_here}건 조회")
+
+    if had_api_failure:
+        errors.append(
+            "별표·서식 전용 검색은 open.law.go.kr API 신청에서 '별표·서식' 체크가 필요할 수 있습니다. "
+            "(기존 법령 조회 결과 및 본문 내 별표·서식 바로가기는 정상 이용 가능합니다.)"
+        )
+
+    items_out = (priority_entries + other_entries)[:max_items]
+    return items_out, logs, errors, debug_records
+
+
+def quick_search_public_laws(
+    keyword: str,
+    progress_callback=None,
+    max_items: int = 10,
+) -> Tuple[List[Dict[str, str]], List[str], List[str], List[Dict[str, Any]]]:
+    """
+    [빠른 검색 - 국가법령정보센터 (제목 + 본문 검색 통합 + 상세 디버그)]
+    Gemini를 호출하지 않고, 키워드 1개로 국가법령정보센터 Open API에서
+    1) 법령명 검색(search=1) → 2) 법령 본문 검색(search=2, display=100, 최대 3페이지) →
+    3) 행정규칙·고시 제목/본문 검색(search=1, 2)을 순차 조회합니다.
+    - 1건(dict) 응답도 정상 1건으로 처리합니다.
+    - HTML 안내 페이지/미승인/파싱 실패 또는 0건 시 요청 URL·마스킹된 파라미터·HTTP 상태코드·응답 500자를 기록합니다.
+    """
+    oc_code = get_secret("LAW_API_OC")
+    items_out: List[Dict[str, str]] = []
+    logs: List[str] = []
+    errors: List[str] = []
+    debug_records: List[Dict[str, Any]] = []
+    captured_zero_debug: List[Dict[str, Any]] = []
+
+    if not oc_code or "여기에_" in oc_code:
+        msg = "국가법령정보센터 Open API 인증코드(`LAW_API_OC`)가 `.streamlit/secrets.toml`에 설정되지 않았습니다."
+        errors.append(msg)
+        logs.append(f"⚠️ {msg}")
+        return items_out, logs, errors, debug_records
+
+    seen_keys = set()
+    priority_candidates: List[Tuple[int, str, Dict[str, Any]]] = []
+    admrul_candidates: List[Tuple[int, str, Dict[str, Any]]] = []
+    secondary_candidates: List[Tuple[int, str, Dict[str, Any]]] = []
+
+    def _register_entries(api_target: str, raw_list: List[Dict[str, Any]]) -> Tuple[int, int]:
+        name_field = "법령명한글" if api_target == "law" else "행정규칙명"
+        mst_field = "법령일련번호" if api_target == "law" else "행정규칙일련번호"
+        id_field = "법령ID" if api_target == "law" else "행정규칙ID"
+        total_added = 0
+        priority_added = 0
+
+        # 동일 법령ID가 현행·시행예정 등으로 중복 내려올 때 '현행' 법령을 우선 채택
+        ordered_list = sorted(
+            [e for e in raw_list if isinstance(e, dict)],
+            key=lambda e: 0 if str(e.get("현행연혁코드", "")).strip() == "현행" else 1,
+        )
+
+        for entry in ordered_list:
+            title = str(entry.get(name_field, "")).strip()
+            mst_id = str(entry.get(mst_field, "")).strip()
+            law_id = str(entry.get(id_field, "")).strip()
+            if not title:
+                continue
+
+            # 법령일련번호(MST) 또는 법령ID 기준으로 search=1 / search=2 간 중복 완전 제거
+            dedup_keys = []
+            if law_id:
+                dedup_keys.append((api_target, "id", law_id))
+            if mst_id:
+                dedup_keys.append((api_target, "mst", mst_id))
+            if not dedup_keys:
+                dedup_keys.append((api_target, "title", title))
+
+            if any(k in seen_keys for k in dedup_keys):
+                continue
+            for k in dedup_keys:
+                seen_keys.add(k)
+            total_added += 1
+
+            is_priority_family = any(fam in title for fam in TARGET_LAW_FAMILIES)
+            if api_target == "law":
+                if is_priority_family:
+                    priority_candidates.append((_law_hierarchy_rank(title), api_target, entry))
+                    priority_added += 1
+                else:
+                    secondary_candidates.append((_law_hierarchy_rank(title), api_target, entry))
+            else:
+                admrul_candidates.append((0 if is_priority_family else 1, api_target, entry))
+        return total_added, priority_added
+
+    # [1단계] 법령명 검색 (search=1, target=law는 기본 현행법령)
+    if progress_callback:
+        progress_callback(f"📜 국가법령정보센터 법령명 검색(search=1) 중: '{keyword}'")
+    title_params = clean_request_params(
+        {"OC": oc_code, "target": "law", "type": "JSON", "search": 1, "query": keyword.strip(), "display": 50}
+    )
+    resp_t, st_t, raw_t_txt, err_http_t, url_t = http_get_safe_with_debug(LAW_SEARCH_URL, params=title_params)
+    if err_http_t or resp_t is None:
+        msg = f"국가법령정보센터 법령명 검색(search=1) 호출 실패: {err_http_t}"
+        errors.append(msg)
+        logs.append(f"❌ {msg}")
+        debug_records.append(build_debug_record("국가법령정보센터 (법령명 search=1)", url_t, title_params, st_t, raw_t_txt, msg))
+    else:
+        parsed_t, parse_err_t = safe_parse_json_or_xml(resp_t)
+        if parse_err_t or not parsed_t:
+            msg = f"국가법령정보센터 법령명 검색(search=1) 오류: {mask_sensitive_text(parse_err_t)}"
+            errors.append(msg)
+            logs.append(f"⚠️ {msg}")
+            debug_records.append(build_debug_record("국가법령정보센터 (법령명 search=1)", url_t, title_params, st_t, raw_t_txt, msg))
+        else:
+            raw_t, _, struct_err_t = _extract_law_list_or_error(parsed_t, "law")
+            if struct_err_t:
+                errors.append(struct_err_t)
+                logs.append(f"⚠️ {struct_err_t}")
+                debug_records.append(build_debug_record("국가법령정보센터 (법령명 search=1)", url_t, title_params, st_t, raw_t_txt, struct_err_t))
+            else:
+                added_t, pri_t = _register_entries("law", raw_t)
+                logs.append(f"✅ 법령명 검색(search=1): 전체 {added_t}건 (화공안전 핵심 법령 {pri_t}건)")
+                if added_t == 0:
+                    captured_zero_debug.append(
+                        build_debug_record("국가법령정보센터 (법령명 search=1)", url_t, title_params, st_t, raw_t_txt, "정상 응답이지만 검색 결과 0건")
+                    )
+
+    # [2단계] 법령 본문 검색 (search=2, display=100, 최대 3페이지까지 순회)
+    max_body_pages = 3
+    body_total_added = 0
+    body_pri_added = 0
+    for page_no in range(1, max_body_pages + 1):
+        if progress_callback:
+            progress_callback(f"📜 국가법령정보센터 본문 검색(search=2, {page_no}쪽) 중: '{keyword}'")
+        body_params = clean_request_params(
+            {
+                "OC": oc_code,
+                "target": "law",
+                "type": "JSON",
+                "search": 2,
+                "query": keyword.strip(),
+                "display": 100,
+                "page": page_no,
+            }
+        )
+        resp_b, st_b, raw_b_txt, err_http_b, url_b = http_get_safe_with_debug(LAW_SEARCH_URL, params=body_params)
+        if err_http_b or resp_b is None:
+            msg = f"국가법령정보센터 본문 검색(search=2, {page_no}쪽) 호출 실패: {err_http_b}"
+            if page_no == 1:
+                errors.append(msg)
+                debug_records.append(build_debug_record("국가법령정보센터 (본문 search=2)", url_b, body_params, st_b, raw_b_txt, msg))
+            logs.append(f"❌ {msg}")
+            break
+
+        parsed_b, parse_err_b = safe_parse_json_or_xml(resp_b)
+        if parse_err_b or not parsed_b:
+            msg = f"국가법령정보센터 본문 검색(search=2, {page_no}쪽) 오류: {mask_sensitive_text(parse_err_b)}"
+            if page_no == 1:
+                errors.append(msg)
+                debug_records.append(build_debug_record("국가법령정보센터 (본문 search=2)", url_b, body_params, st_b, raw_b_txt, msg))
+            logs.append(f"⚠️ {msg}")
+            break
+
+        raw_b, total_cnt_b, struct_err_b = _extract_law_list_or_error(parsed_b, "law")
+        if struct_err_b:
+            if page_no == 1:
+                errors.append(struct_err_b)
+                debug_records.append(build_debug_record("국가법령정보센터 (본문 search=2)", url_b, body_params, st_b, raw_b_txt, struct_err_b))
+            logs.append(f"⚠️ {struct_err_b}")
+            break
+
+        added_b, pri_b = _register_entries("law", raw_b)
+        body_total_added += added_b
+        body_pri_added += pri_b
+
+        if page_no == 1 and added_b == 0:
+            captured_zero_debug.append(
+                build_debug_record("국가법령정보센터 (본문 search=2)", url_b, body_params, st_b, raw_b_txt, f"정상 응답(totalCnt={total_cnt_b})이지만 신규 일치 0건")
+            )
+
+        if len(raw_b) < 100 or page_no * 100 >= total_cnt_b:
+            break
+
+    logs.append(f"✅ 법령 본문 검색(search=2): 신규 {body_total_added}건 (화공안전 핵심 법령 {body_pri_added}건)")
+
+    # [3단계] 행정규칙·고시 검색 (제목 search=1 + 본문 search=2)
+    for adm_search, adm_label in ((1, "제목"), (2, "본문")):
+        if progress_callback:
+            progress_callback(f"📜 국가법령정보센터 행정규칙·고시 {adm_label} 검색 중: '{keyword}'")
+        adm_params = clean_request_params(
+            {
+                "OC": oc_code,
+                "target": "admrul",
+                "type": "JSON",
+                "search": adm_search,
+                "query": keyword.strip(),
+                "display": 20,
+            }
+        )
+        resp_a, st_a, raw_a_txt, err_http_a, url_a = http_get_safe_with_debug(LAW_SEARCH_URL, params=adm_params)
+        if err_http_a or resp_a is None:
+            logs.append(f"⚠️ 행정규칙 {adm_label} 검색 호출 실패: {err_http_a}")
+            continue
+        parsed_a, parse_err_a = safe_parse_json_or_xml(resp_a)
+        if parse_err_a or not parsed_a:
+            logs.append(f"⚠️ 행정규칙 {adm_label} 검색 파싱 실패: {mask_sensitive_text(parse_err_a)}")
+            continue
+        raw_a, _, struct_err_a = _extract_law_list_or_error(parsed_a, "admrul")
+        if struct_err_a:
+            logs.append(f"⚠️ {struct_err_a}")
+            continue
+        added_a, _ = _register_entries("admrul", raw_a)
+        logs.append(f"✅ 행정규칙·고시 {adm_label} 검색: {added_a}건")
+
+    # 우선순위 결합: 1) 화공안전 핵심 법령 → 2) 관련 고시 → 3) 기타 본문 일치 법령
+    priority_candidates.sort(key=lambda x: (x[0], str(x[2].get("법령명한글", ""))))
+    admrul_candidates.sort(key=lambda x: (x[0], str(x[2].get("행정규칙명", ""))))
+    secondary_candidates.sort(key=lambda x: (x[0], str(x[2].get("법령명한글", ""))))
+
+    merged_candidates = (
+        [(t, e) for _, t, e in priority_candidates]
+        + [(t, e) for _, t, e in admrul_candidates[:4]]
+        + [(t, e) for _, t, e in secondary_candidates]
+    )
+
+    kw_tokens = [keyword.strip()] + [t for t in re.findall(r"[가-힣A-Za-z0-9-]{2,}", keyword) if t != keyword.strip()]
+    selected_candidates = merged_candidates[:max_items]
+    for idx, (api_target, entry) in enumerate(selected_candidates, start=1):
+        name_field = "법령명한글" if api_target == "law" else "행정규칙명"
+        id_field = "법령일련번호" if api_target == "law" else "행정규칙일련번호"
+        law_id_field = "법령ID" if api_target == "law" else "행정규칙ID"
+        title = str(entry.get(name_field, "")).strip()
+        mst_id = str(entry.get(id_field, "")).strip()
+        law_id = str(entry.get(law_id_field, "")).strip()
+        category = str(
+            entry.get("법령구분명")
+            or entry.get("행정규칙종류")
+            or ("법령" if api_target == "law" else "행정규칙/고시")
+        ).strip()
+        eff_date = format_yyyymmdd(entry.get("시행일자") or "")
+        prom_date = format_yyyymmdd(entry.get("공포일자") or entry.get("발령일자") or "")
+        prom_no = str(entry.get("공포번호") or entry.get("발령번호") or "").strip()
+        prom_info = f"제{prom_no}호 ({prom_date})" if prom_no else prom_date
+        rev_type = str(entry.get("제개정구분명") or "현행").strip()
+        detail_link = str(entry.get("법령상세링크") or entry.get("행정규칙상세링크") or "").strip()
+        web_link = _build_law_web_link(api_target, mst_id, title, detail_link)
+
+        excerpt = "상세 원문은 아래 국가법령정보센터 원문 링크에서 직접 확인하세요."
+        matched_annexes: List[Dict[str, str]] = []
+        all_annexes: List[Dict[str, str]] = []
+
+        if mst_id:
+            if progress_callback:
+                progress_callback(f"📄 법령 원문·별표 발췌 중 ({idx}/{len(selected_candidates)}): {title}")
+            try:
+                svc_params = {"OC": oc_code, "target": api_target, "type": "JSON"}
+                if api_target == "law":
+                    svc_params["MST"] = mst_id
+                else:
+                    svc_params["ID"] = mst_id
+                detail_resp = http_get_with_retry(LAW_SERVICE_URL, params=svc_params)
+                detail_parsed, detail_err = safe_parse_json_or_xml(detail_resp)
+                if not detail_err and detail_parsed:
+                    # 1) 법령/행정규칙 본문 내 `별표` → `별표단위` 파싱 (단일 dict / 복수 list 모두 지원)
+                    matched_annexes, all_annexes = _extract_annexes_from_law_detail(
+                        detail_parsed,
+                        keywords=kw_tokens,
+                    )
+
+                    # 2) 조문 본문 키워드 발췌 + 별표 매칭 우선 안내
+                    if api_target == "law":
+                        _, matched_articles = _extract_relevant_articles_from_law_detail(
+                            detail_parsed,
+                            keywords=kw_tokens,
+                            max_articles=4,
+                            max_chars_per_article=450,
+                        )
+                        if matched_articles:
+                            excerpt = matched_articles
+                        elif matched_annexes:
+                            # 조문 본문에 없어도 별표·서식에 키워드가 있으면 별표 발췌 내용을 우선 안내
+                            annex_preview = "\n".join(
+                                [f"- **{ax['label']}**: {ax['snippet']}" for ax in matched_annexes[:3]]
+                            )
+                            excerpt = (
+                                f"📌 조문 본문보다 **별표·서식({len(matched_annexes)}건)**에서 '{keyword}' 내용이 확인되었습니다:\n\n"
+                                f"{annex_preview}"
+                            )
+                        elif all_annexes:
+                            excerpt = (
+                                f"조문 본문 및 텍스트형 별표에서 '{keyword}' 직접 일치 구절이 확인되지 않았습니다. "
+                                f"이미지형 별표일 수 있으므로 아래 **전체 별표·서식 목록({len(all_annexes)}건)**의 PDF/HWP 링크에서 직접 확인하세요."
+                            )
+                        else:
+                            excerpt = f"조문 본문에서 '{keyword}' 직접 일치 구절이 확인되지 않았습니다. 원문 링크에서 별표·서식을 확인하세요."
+                    else:
+                        if matched_annexes:
+                            annex_preview = "\n".join(
+                                [f"- **{ax['label']}**: {ax['snippet']}" for ax in matched_annexes[:3]]
+                            )
+                            excerpt = f"📌 행정규칙 내 **별표·서식({len(matched_annexes)}건)**에서 '{keyword}' 내용이 확인되었습니다:\n\n{annex_preview}"
+                        else:
+                            admrul_body = detail_parsed.get("AdmRulService", detail_parsed)
+                            flat_txt = re.sub(r"\s+", " ", str(admrul_body))
+                            excerpt = flat_txt[:700] + ("..." if len(flat_txt) > 700 else "")
+            except Exception as detail_exc:
+                logs.append(f"⚠️ '{title}' 상세 조문·별표 발췌 생략: {mask_sensitive_text(detail_exc)}")
+
+        items_out.append(
+            {
+                "id": f"{api_target}_{mst_id or idx}",
+                "source": "국가법령정보센터",
+                "title": title,
+                "category": category,
+                "effective_date": eff_date,
+                "promulgation_info": prom_info,
+                "rev_type": rev_type,
+                "excerpt": excerpt,
+                "link": web_link,
+                "api_target": api_target,
+                "mst_id": mst_id,
+                "law_id": law_id,
+                "matched_annexes": matched_annexes,
+                "all_annexes": all_annexes,
+            }
+        )
+
+    # 최종 결과가 0건인데 에러 디버그가 없다면, 0건 응답 원문 디버그를 반드시 노출
+    if len(items_out) == 0 and not debug_records and captured_zero_debug:
+        debug_records.extend(captured_zero_debug)
+
+    return items_out, logs, errors, debug_records
+
+
+def quick_search_kosha_guides(
+    keyword: str,
+    category: str = KOSHA_GUIDE_CATEGORY_CODE,
+    progress_callback=None,
+    max_items: int = 10,
+) -> Tuple[List[Dict[str, Any]], List[str], List[str], List[Dict[str, Any]]]:
+    """
+    [빠른 검색 - 공공데이터포털 KOSHA GUIDE 전용 API (category=7)]
+    법령 조문이 섞이지 않도록 반드시 KOSHA GUIDE 전용 카테고리 코드(category="7")로 호출합니다.
+    (폐지된 구형 웹 검색 크롤링은 제거하고 공공데이터포털 공식 API만 사용)
+    """
+    items_out, logs, errors, debug_records = _call_kosha_smart_search(
+        keyword=keyword,
+        max_items=max_items,
+        category=KOSHA_GUIDE_CATEGORY_CODE,
+        progress_callback=progress_callback,
+    )
+    if not items_out:
+        logs.append(f"ℹ️ KOSHA GUIDE API 조회 결과 0건 — 신규 산업안전포털({KOSHA_PORTAL_GUIDE_URL}) 직접 검색 참고")
+    return items_out, logs, errors, debug_records
+
+
+def quick_search_public_sources(
+    keyword: str,
+    include_law: bool = True,
+    include_byl: bool = True,
+    include_kosha: bool = True,
+    kosha_category: str = KOSHA_GUIDE_CATEGORY_CODE,
+    progress_callback=None,
+) -> Dict[str, Any]:
+    """
+    [빠른 검색 통합 실행기]
+    선택된 공공 API(국가법령정보센터 법령 / 별표·서식 전용 / KOSHA 스마트검색)를 각각 독립된 예외 처리로 조회합니다.
+    - 어느 한쪽 API가 실패(예: 별표·서식 미승인, KOSHA 오류)하더라도 나머지 조회 결과는 화면에 정상 출력됩니다.
+    - 0건이거나 오류가 발생하면 디버그 정보(마스킹된 URL/파라미터, HTTP 상태코드, 응답 500자)를 함께 반환합니다.
+    """
+    all_items: List[Dict[str, Any]] = []
+    all_logs: List[str] = []
+    all_errors: List[str] = []
+    all_debug: List[Dict[str, Any]] = []
+    law_count = 0
+    byl_count = 0
+    kosha_count = 0
+
+    if include_law:
+        try:
+            law_items, law_logs, law_errs, law_debug = quick_search_public_laws(
+                keyword=keyword, progress_callback=progress_callback
+            )
+            law_count = len(law_items)
+            all_items.extend(law_items)
+            all_logs.extend([mask_sensitive_text(x) for x in law_logs])
+            all_errors.extend([mask_sensitive_text(x) for x in law_errs])
+            all_debug.extend(law_debug)
+        except Exception as law_exc:
+            safe_msg = f"국가법령정보센터 조회 중 예기치 않은 오류: {mask_sensitive_text(law_exc)}"
+            all_errors.append(safe_msg)
+            all_logs.append(f"❌ {safe_msg}")
+
+    if include_byl:
+        try:
+            byl_items, byl_logs, byl_errs, byl_debug = quick_search_public_annexes(
+                keyword=keyword, progress_callback=progress_callback
+            )
+            byl_count = len(byl_items)
+            all_items.extend(byl_items)
+            all_logs.extend([mask_sensitive_text(x) for x in byl_logs])
+            all_errors.extend([mask_sensitive_text(x) for x in byl_errs])
+            all_debug.extend(byl_debug)
+        except Exception as byl_exc:
+            safe_msg = (
+                "별표·서식 전용 검색은 open.law.go.kr API 신청에서 '별표·서식' 체크가 필요할 수 있습니다. "
+                f"(상세: {mask_sensitive_text(byl_exc)})"
+            )
+            all_errors.append(safe_msg)
+            all_logs.append(f"⚠️ {safe_msg}")
+
+    if include_kosha:
+        try:
+            kosha_items, kosha_logs, kosha_errs, kosha_debug = quick_search_kosha_guides(
+                keyword=keyword,
+                category=kosha_category,
+                progress_callback=progress_callback,
+            )
+            kosha_count = len(kosha_items)
+            all_items.extend(kosha_items)
+            all_logs.extend([mask_sensitive_text(x) for x in kosha_logs])
+            all_errors.extend([mask_sensitive_text(x) for x in kosha_errs])
+            all_debug.extend(kosha_debug)
+        except Exception as kosha_exc:
+            safe_msg = f"공공데이터포털 KOSHA API 조회 중 예기치 않은 오류: {mask_sensitive_text(kosha_exc)}"
+            all_errors.append(safe_msg)
+            all_logs.append(f"❌ {safe_msg}")
+
+    return {
+        "keyword": keyword,
+        "items": all_items,
+        "logs": all_logs,
+        "errors": all_errors,
+        "debug_records": all_debug,
+        "law_count": law_count,
+        "byl_count": byl_count,
+        "kosha_count": kosha_count,
+        "include_law": include_law,
+        "include_byl": include_byl,
+        "include_kosha": include_kosha,
+        "searched_at": datetime.now(KST).strftime("%Y-%m-%d %H:%M"),
+    }
+
+
+def summarize_quick_search_with_gemini(
+    keyword: str,
+    selected_items: List[Dict[str, Any]],
+    model_name: str,
+    max_retries: int = 4,
+    base_delay: float = 2.5,
+) -> str:
+    """
+    [선택적 AI 핵심 요약]
+    사용자가 [선택 항목 AI 핵심 요약(Gemini)] 버튼을 눌렀을 때만 실행됩니다.
+    전달받은 실제 공공 API 원문 항목(조문 + 별표·서식 발췌)만 근거로 요약하며, 429/503 자동 재시도를 포함합니다.
+    """
+    api_key = get_secret("GEMINI_API_KEY")
+    genai.configure(api_key=api_key)
+
+    summary_system_prompt = (
+        "너는 산업안전지도사를 돕는 법규 원문 요약 서기다. "
+        "반드시 사용자가 제공한 [조회된 공공데이터 원문]에 실제로 포함된 법령명, 조항 번호, 별표·서식 번호, 시행일, "
+        "KOSHA Guide 번호 및 원문 내용만 사용하여 현장 핵심 요약을 마크다운으로 작성하라. "
+        "원문에 없는 수치(규정량, 노출기준, 인화점 등)나 법 조항 번호는 절대 임의로 덧붙이지 말고, "
+        "원문에 확인되지 않는 세부 기준은 '[국가법령정보센터 직접 검색 요망]'이라고 표기하라."
+    )
+
+    model = genai.GenerativeModel(
+        model_name=model_name,
+        system_instruction=summary_system_prompt,
+        generation_config={"temperature": 0.0, "top_p": 0.85},
+    )
+
+    raw_blocks = []
+    for idx, item in enumerate(selected_items, start=1):
+        annex_lines = ""
+        matched_annexes = item.get("matched_annexes") or []
+        if matched_annexes:
+            annex_lines = "\n- 일치 별표·서식:\n" + "\n".join(
+                [f"  * {ax['label']}: {ax['snippet']}" for ax in matched_annexes[:4]]
+            )
+        raw_blocks.append(
+            f"[{idx}] ({item['source']}) {item['title']}\n"
+            f"- 구분: {item['category']} | 시행일: {item['effective_date']} | 공포/지침번호: {item['promulgation_info']}\n"
+            f"- 발췌 원문:\n{item['excerpt']}{annex_lines}\n"
+            f"- 원문 링크: {item['link']}"
+        )
+
+    user_prompt = (
+        f"검색 키워드: {keyword}\n\n"
+        f"[조회된 공공데이터 원문]\n"
+        + "\n\n".join(raw_blocks)
+        + "\n\n위 원문만을 근거로 다음 3가지를 모바일에서 보기 쉽게 간결히 정리해 주세요:\n"
+        "1. 키워드 관련 핵심 적용 법령·지침 요약 (표)\n"
+        "2. 원문에서 확인된 주요 조항·권고사항 핵심 포인트\n"
+        "3. 현장에서 원문 직접 확인이 추가로 필요한 사항"
+    )
+
+    status_box = st.empty()
+    last_err: Optional[Exception] = None
+
+    for attempt in range(max_retries + 1):
+        try:
+            if attempt == 0:
+                status_box.info(f"🤖 선택한 {len(selected_items)}개 공공데이터 원문을 Gemini로 핵심 요약 중입니다...")
+            else:
+                status_box.info(f"🔄 AI 서버 재연결 시도 중... ({attempt}/{max_retries}회차)")
+
+            response = model.generate_content(user_prompt)
+            summary_text = getattr(response, "text", None)
+            if not summary_text or not summary_text.strip():
+                raise ValueError("Gemini API가 빈 응답을 반환했습니다.")
+            status_box.empty()
+            return summary_text.strip()
+        except Exception as err:
+            last_err = err
+            retryable, reason = is_retryable_gemini_error(err)
+            if retryable and attempt < max_retries:
+                wait_sec = base_delay * (2 ** attempt) + random.uniform(0.5, 1.5)
+                status_box.warning(
+                    f"⚠️ {reason} 발생! 약 {wait_sec:.1f}초 후 자동 재시도합니다... ({attempt + 1}/{max_retries})"
+                )
+                time.sleep(wait_sec)
+                continue
+            status_box.empty()
+            if not retryable:
+                raise RuntimeError(f"Gemini 요약 호출 오류(재시도 불가): {reason}") from err
+            break
+
+    raise RuntimeError(
+        f"AI 서버 혼잡(429/503 등)으로 총 {max_retries + 1}회 시도했으나 실패했습니다. (마지막 오류: {last_err})"
+    ) from last_err
+
+
+# ------------------------------------------------------------------------------
+# [블록 9-2] 원문 보관함(saved_regulations) 전체 원문 수집·포맷·검색 도우미
+# 비유: 검색 결과에서 '원문 DB에 저장'을 누르면, 국가법령정보센터에 다시 들어가
+#       요약본이 아닌 법령 전체 조문과 별표·서식 링크까지 1권의 책처럼 통째로 제본해
+#       Neon DB에 넣어 두고, 보관함에서 인터넷 API 호출 없이 즉시 펼쳐 읽게 돕는 사서입니다.
+# ------------------------------------------------------------------------------
+def build_regulation_doc_key(item: Dict[str, Any]) -> str:
+    """중복 저장 방지(UNIQUE doc_key)를 위한 안정적인 고유 식별키를 생성합니다."""
+    api_target = str(item.get("api_target") or "").strip()
+    law_id = str(item.get("law_id") or "").strip()
+    mst_id = str(item.get("mst_id") or "").strip()
+    byl_seq = str(item.get("byl_seq") or "").strip()
+    guide_code = str(item.get("guide_code") or "").strip()
+
+    if api_target in ("law", "admrul") and law_id:
+        return f"{api_target}_id_{law_id}"
+    if api_target in ("law", "admrul") and mst_id:
+        return f"{api_target}_mst_{mst_id}"
+    if api_target in ("licbyl", "admbyl") and byl_seq:
+        return f"{api_target}_seq_{byl_seq}"
+    if item.get("is_kosha_guide") and guide_code:
+        return f"kosha_guide_{guide_code}"
+
+    title_norm = re.sub(r"\s+", "", str(item.get("title") or ""))[:80]
+    prom_norm = re.sub(r"\s+", "", str(item.get("promulgation_info") or ""))[:40]
+    source_norm = re.sub(r"\s+", "", str(item.get("source") or "doc"))[:30]
+    return f"{source_norm}_{title_norm}_{prom_norm}"
+
+
+def _format_complete_law_full_text(
+    detail_parsed: Dict[str, Any],
+    api_target: str,
+    item: Dict[str, Any],
+) -> str:
+    """
+    lawService.do 응답(target=law 또는 target=admrul)에서
+    전체 조문 텍스트(항·호·목 포함)와 전체 별표·서식 목록(PDF/HWP 링크 + 별표내용)을
+    마크다운 전체 원문으로 깔끔하게 조립합니다.
+    """
+    title = str(item.get("title") or "").strip()
+    eff_date = str(item.get("effective_date") or "").strip()
+    prom_info = str(item.get("promulgation_info") or "").strip()
+    web_link = str(item.get("link") or "").strip()
+
+    lines: List[str] = [
+        f"# {title}",
+        f"- **출처:** {item.get('source', '국가법령정보센터')} | **구분:** {item.get('category', '-')}",
+        f"- **시행일 / 발령일:** {eff_date} | **공포·발령번호:** {prom_info}",
+        f"- **공식 원문 링크:** {web_link}",
+        "",
+    ]
+
+    if api_target == "law":
+        law_body = detail_parsed.get("법령", detail_parsed)
+        if isinstance(law_body, dict):
+            # 1) 개정이유 (있는 경우)
+            reason_node = law_body.get("개정이유")
+            rev_reason = ""
+            if isinstance(reason_node, dict):
+                rev_reason = _flatten_annex_content(reason_node.get("개정이유내용"))
+            elif isinstance(reason_node, str):
+                rev_reason = _strip_html_tags(reason_node)
+            if rev_reason:
+                lines.append("## 개정이유")
+                lines.append(rev_reason)
+                lines.append("")
+
+            # 2) 전체 조문 원문 (조문번호·제목·본문·항·호·목 전부 수집)
+            jomun_section = law_body.get("조문", {})
+            jomun_units = ensure_list(jomun_section.get("조문단위") if isinstance(jomun_section, dict) else None)
+            if jomun_units:
+                lines.append("## 전체 조문 원문")
+                lines.append("")
+                for unit in jomun_units:
+                    if not isinstance(unit, dict):
+                        continue
+                    art_no = str(unit.get("조문번호") or "").strip()
+                    art_branch = str(unit.get("조문가지번호") or "").strip()
+                    art_title = _strip_html_tags(str(unit.get("조문제목") or ""))
+                    art_content = _clean_kosha_body_text(str(unit.get("조문내용") or ""))
+
+                    no_label = f"제{art_no}조의{art_branch}" if (art_no and art_branch) else (f"제{art_no}조" if art_no else "")
+                    if no_label:
+                        header_str = f"### {no_label} ({art_title})" if art_title else f"### {no_label}"
+                        lines.append(header_str)
+                    elif art_title:
+                        lines.append(f"### {art_title}")
+
+                    if art_content:
+                        lines.append(art_content)
+
+                    for hang in ensure_list(unit.get("항")):
+                        if isinstance(hang, dict):
+                            h_txt = _clean_kosha_body_text(str(hang.get("항내용") or ""))
+                            if h_txt:
+                                lines.append(h_txt)
+                            for ho in ensure_list(hang.get("호")):
+                                if isinstance(ho, dict):
+                                    ho_txt = _clean_kosha_body_text(str(ho.get("호내용") or ""))
+                                    if ho_txt:
+                                        lines.append(f"  {ho_txt}")
+                                    for mok in ensure_list(ho.get("목")):
+                                        if isinstance(mok, dict):
+                                            m_txt = _clean_kosha_body_text(str(mok.get("목내용") or ""))
+                                            if m_txt:
+                                                lines.append(f"    {m_txt}")
+                                        elif isinstance(mok, str) and mok.strip():
+                                            lines.append(f"    {_clean_kosha_body_text(mok)}")
+                                elif isinstance(ho, str) and ho.strip():
+                                    lines.append(f"  {_clean_kosha_body_text(ho)}")
+                        elif isinstance(hang, str) and hang.strip():
+                            lines.append(_clean_kosha_body_text(hang))
+                    lines.append("")
+    else:
+        # 행정규칙·고시(target=admrul) 전체 본문 추출
+        adm_body = detail_parsed.get("AdmRulService") or detail_parsed.get("행정규칙") or detail_parsed
+        if isinstance(adm_body, dict):
+            lines.append("## 행정규칙·고시 전체 본문")
+            lines.append("")
+            clause_node = adm_body.get("조문내용")
+            if clause_node:
+                for raw_clause in ensure_list(clause_node):
+                    c_txt = _clean_kosha_body_text(str(raw_clause))
+                    if c_txt:
+                        # 조문 시작 패턴(제1조, 제2조...)에 마크다운 헤더를 붙여 조문별 보기 지원
+                        if re.match(r"^제\s*\d+\s*조", c_txt):
+                            first_line = c_txt.splitlines()[0][:60]
+                            lines.append(f"### {first_line}")
+                        lines.append(c_txt)
+                        lines.append("")
+            else:
+                # 조문내용 키가 없는 행정규칙 구조일 경우 텍스트 필드 전체를 정리해 저장
+                for k, v in adm_body.items():
+                    if k in ("별표", "행정규칙기본정보"):
+                        continue
+                    flat_v = _flatten_annex_content(v)
+                    if flat_v:
+                        lines.append(f"### {k}")
+                        lines.append(flat_v)
+                        lines.append("")
+
+    # 3) 전체 별표·서식 목록 (PDF/HWP 링크 + 별표 텍스트 내용 전체)
+    _, all_annexes_meta = _extract_annexes_from_law_detail(detail_parsed, keywords=[])
+    container = (
+        detail_parsed.get("법령")
+        or detail_parsed.get("AdmRulService")
+        or detail_parsed.get("행정규칙")
+        or detail_parsed
+    )
+    annex_root = container.get("별표") if isinstance(container, dict) else None
+    raw_units = ensure_list(annex_root.get("별표단위")) if isinstance(annex_root, dict) else ensure_list(annex_root)
+
+    if all_annexes_meta:
+        lines.append(f"## 별표·서식 목록 및 내용 ({len(all_annexes_meta)}건)")
+        lines.append("")
+        for idx, ax in enumerate(all_annexes_meta):
+            link_parts = []
+            if ax.get("pdf_link"):
+                link_parts.append(f"[PDF 보기]({ax['pdf_link']})")
+            if ax.get("hwp_link"):
+                link_parts.append(f"[HWP 다운로드]({ax['hwp_link']})")
+            link_str = " | ".join(link_parts) if link_parts else "파일 링크 없음"
+            lines.append(f"### {ax['label']}")
+            lines.append(f"- 파일 바로가기: {link_str}")
+            if idx < len(raw_units) and isinstance(raw_units[idx], dict):
+                ax_content = _flatten_annex_content(raw_units[idx].get("별표내용"))
+                if ax_content:
+                    lines.append(ax_content)
+            lines.append("")
+
+    return "\n".join(lines).strip()
+
+
+def collect_full_regulation_text_for_save(item: Dict[str, Any]) -> str:
+    """
+    저장 버튼 클릭 시 항목 유형에 맞춰 실제 전체 원문 텍스트를 수집합니다.
+    - 국가법령정보센터(law / admrul): lawService.do를 호출해 전체 조문 + 별표·서식(PDF/HWP 링크 포함) 전체 수집
+    - KOSHA GUIDE: API에서 받아온 지침 본문 전체 텍스트 구성
+    - 별표·서식 전용 검색(licbyl / admbyl): 별표 상세 정보 + PDF/HWP 링크 구성
+    """
+    api_target = str(item.get("api_target") or "").strip()
+    mst_id = str(item.get("mst_id") or "").strip()
+    oc_code = get_secret("LAW_API_OC")
+
+    # 1) 국가법령정보센터 법령 / 행정규칙 → lawService.do로 실제 전체 원문 수집
+    if api_target in ("law", "admrul") and mst_id and oc_code and "여기에_" not in oc_code:
+        svc_params: Dict[str, Any] = {"OC": oc_code, "target": api_target, "type": "JSON"}
+        if api_target == "law":
+            svc_params["MST"] = mst_id
+        else:
+            svc_params["ID"] = mst_id
+
+        detail_resp = http_get_with_retry(LAW_SERVICE_URL, params=svc_params, timeout=(5, 25))
+        detail_parsed, detail_err = safe_parse_json_or_xml(detail_resp)
+        if detail_err or not detail_parsed:
+            raise RuntimeError(f"상세 원문(lawService.do) 조회 실패: {mask_sensitive_text(detail_err)}")
+        return _format_complete_law_full_text(detail_parsed, api_target=api_target, item=item)
+
+    # 2) KOSHA GUIDE → API에서 받아온 본문 전체 텍스트 저장
+    if item.get("is_kosha_guide"):
+        pure_title = str(item.get("pure_title") or item.get("title") or "").strip()
+        guide_code = str(item.get("guide_code") or "").strip()
+        body_full = str(item.get("body_full") or "").strip()
+        rel_kw = str(item.get("related_keywords") or "").strip()
+        lines = [
+            f"# {pure_title}",
+            f"- **출처:** {item.get('source', 'KOSHA GUIDE (공공API)')} | **구분:** KOSHA GUIDE",
+            f"- **지침코드:** {guide_code or '미표기'} | **제·개정일:** {item.get('effective_date', '-')}",
+            f"- **신규 산업안전포털 검색:** {item.get('link', KOSHA_PORTAL_GUIDE_URL)}",
+            "",
+            "## KOSHA GUIDE 본문 전체",
+            "",
+            body_full or str(item.get("excerpt") or "본문 내용 없음"),
+        ]
+        if rel_kw:
+            lines.extend(["", f"- **연관 키워드:** {rel_kw}"])
+        return "\n".join(lines).strip()
+
+    # 3) 별표·서식 전용 검색(licbyl / admbyl) 및 기타 항목
+    lines = [
+        f"# {item.get('title', '')}",
+        f"- **출처:** {item.get('source', '-')} | **구분:** {item.get('category', '-')}",
+        f"- **일자/번호:** {item.get('effective_date', '-')} / {item.get('promulgation_info', '-')}",
+        f"- **원문 링크:** {item.get('link', '-')}",
+        "",
+        str(item.get("excerpt") or ""),
+    ]
+    return "\n".join(lines).strip()
+
+
+ASCII_BOX_CHARS_RE = re.compile(r"[┌┐└┘├┤┬┴┼─│┏┓┗┛┣┫┳┻╋━┃═║╔╗╚╝╠╣╦╩╬]")
+PURE_BORDER_LINE_RE = re.compile(r"^[\s┌┐└┘├┤┬┴┼─┏┓┗┛┣┫┳┻╋━═╔╗╚╝╠╣╦╩╬\-\+_=]+$")
+
+
+def _split_regulation_sections(full_text: str) -> List[Tuple[str, str]]:
+    """
+    저장된 전체 원문을 조문(제N조)·별표·서식·섹션 단위로 나누어 목차/바로가기 선택기 목록을 만듭니다.
+    - 마크다운 헤더(## / ###)가 있으면 우선 분할하고, 헤더가 없는 원문도 제N조 / [별표 N] / [서식 N] 패턴으로 분할합니다.
+    """
+    if not full_text:
+        return []
+
+    if re.search(r"(?m)^#{2,3}\s+", full_text):
+        parts = re.split(r"(?m)(?=^#{2,3}\s+)", full_text)
+    else:
+        parts = re.split(r"(?m)(?=^(?:제\s*\d+\s*조(?:\s*의\s*\d+)?|\[?(?:별표|서식)\s*\d+))", full_text)
+
+    sections: List[Tuple[str, str]] = []
+    for idx, part in enumerate(parts):
+        chunk = part.strip()
+        if not chunk:
+            continue
+        first_line = chunk.splitlines()[0].lstrip("#").strip()
+        clean_title = first_line[:68] if first_line else f"구간 {idx + 1}"
+
+        if re.search(r"(별표|서식)", clean_title):
+            badge = "📎"
+        elif re.match(r"^제\s*\d+\s*조", clean_title):
+            badge = "📜"
+        elif "KOSHA" in clean_title.upper():
+            badge = "📘"
+        else:
+            badge = "📌"
+
+        sections.append((f"{badge} {clean_title}", chunk))
+    return sections
+
+
+def _escape_and_highlight_plain(text_val: str, keyword: str) -> Tuple[str, int]:
+    """일반 텍스트를 HTML 이스케이프한 뒤 검색어만 <mark> 태그로 안전하게 하이라이트합니다."""
+    escaped = html.escape(text_val or "", quote=False)
+    kw = (keyword or "").strip()
+    if not kw:
+        return escaped, 0
+    escaped_kw = html.escape(kw, quote=False)
+    pattern = re.compile(re.escape(escaped_kw), re.IGNORECASE)
+    highlighted, hits = pattern.subn(
+        lambda m: f'<mark class="kw-hl" style="background-color:#fff3a8;padding:0 2px;border-radius:2px;">{m.group(0)}</mark>',
+        escaped,
+    )
+    return highlighted, hits
+
+
+def _format_inline_markdown_safe(line: str, keyword: str) -> Tuple[str, int]:
+    """
+    한 줄의 마크다운(링크·굵게·인라인코드)을 HTML 태그 깨짐 없이 안전하게 변환하고
+    검색어 하이라이트(<mark>)를 링크 URL 외부 텍스트에만 적용합니다.
+    """
+    tokens = re.split(r"(\[[^\]]+\]\(https?://[^)\s]+\))", line)
+    out_parts: List[str] = []
+    total_hits = 0
+
+    for tok in tokens:
+        link_match = re.fullmatch(r"\[([^\]]+)\]\((https?://[^)\s]+)\)", tok)
+        if link_match:
+            lbl_raw, href_raw = link_match.group(1), link_match.group(2)
+            lbl_hl, h = _escape_and_highlight_plain(lbl_raw, keyword)
+            total_hits += h
+            safe_href = html.escape(href_raw, quote=True)
+            out_parts.append(f'<a href="{safe_href}" target="_blank" rel="noopener noreferrer">{lbl_hl}</a>')
+        else:
+            seg, h = _escape_and_highlight_plain(tok, keyword)
+            total_hits += h
+            seg = re.sub(r"\*\*([^*]+)\*\*", r"<strong>\1</strong>", seg)
+            seg = re.sub(r"`([^`]+)`", r"<code>\1</code>", seg)
+            out_parts.append(seg)
+    return "".join(out_parts), total_hits
+
+
+def _is_pipe_table_line(line: str, allow_single_pipe: bool = False) -> bool:
+    """파이프(| 또는 │)로 열이 나뉜 표 행인지 판별합니다."""
+    stripped = line.strip()
+    if not stripped or PURE_BORDER_LINE_RE.match(stripped):
+        return False
+    pipe_cnt = stripped.count("│") + stripped.count("|")
+    if pipe_cnt >= 2:
+        return True
+    if allow_single_pipe and pipe_cnt == 1:
+        # 링크/구분 메타 라인(- **출처:** ... | **구분:** ...)은 표로 오인하지 않도록 제외
+        if stripped.startswith(("- **", "* **", "#")):
+            return False
+        return True
+    return False
+
+
+def _clean_cell_box_artifacts(cell_text: str) -> str:
+    """셀 내부에 섞인 순수 박스 테두리 기호만 정리하고 법령 수치·자격·연수·대수 텍스트는 그대로 보존합니다."""
+    cleaned = re.sub(r"[┌┐└┘├┤┬┴┼─┏┓┗┛┣┫┳┻╋━═╔╗╚╝╠╣╦╩╬]+", " ", cell_text or "")
+    cleaned = re.sub(r"\s+", " ", cleaned).strip()
+    # 단독 파이프 파편만 양 끝에서 정리
+    return cleaned.strip("|│ ")
+
+
+def _split_pipe_cells(line: str) -> List[str]:
+    """파이프(| 또는 │) 구분 행에서 각 열의 셀 텍스트를 추출합니다."""
+    norm = line.strip().replace("│", "|").replace("┃", "|").replace("║", "|")
+    if norm.startswith("|"):
+        norm = norm[1:]
+    if norm.endswith("|"):
+        norm = norm[:-1]
+    return [_clean_cell_box_artifacts(c) for c in norm.split("|")]
+
+
+KOREAN_PARTICLE_STARTS = (
+    "을", "를", "이", "가", "은", "는", "의", "에", "에서", "로", "으로",
+    "와", "과", "및", "등", "이상", "이하", "미만", "초과", "것", "함", "할", "한",
+)
+CLAUSE_MARKER_START_RE = re.compile(
+    r"^(?:[가-하]\.\s*|[가-하]\)\s*|\d+\)\s*|\d+\.\s*|[①-⑮]\s*|비고[:\s]?|※\s*|-\s*|•\s*)"
+)
+
+
+def _append_cell_line(existing: str, addition: str) -> str:
+    """여러 줄로 나뉜 ASCII 셀 텍스트를 조문 기호(가., 1), 비고 등)는 줄바꿈하고 문장 조각은 자연스럽게 이어 붙입니다."""
+    add = addition.strip()
+    if not add:
+        return existing
+    if not existing:
+        return add
+    if CLAUSE_MARKER_START_RE.match(add):
+        return f"{existing}\n{add}"
+    # 이전 줄 끝이 한글이고 다음 줄이 단독 조사/어미 파편으로 시작하면 공백 없이 이어 붙임
+    first_tok = add.split()[0]
+    if existing[-1].isalnum() and first_tok in KOREAN_PARTICLE_STARTS and len(first_tok) <= 2:
+        return f"{existing}{add}"
+    return f"{existing} {add}"
+
+
+def _merge_logical_pipe_rows(table_lines: List[str]) -> List[List[str]]:
+    """
+    ASCII 박스 구분선(├───┼───┤) 사이의 여러 물리 줄을 하나의 논리 행(예: 4번 국소배기장치 전체)으로 병합합니다.
+    - 표의 열이 1줄씩 산산조각 나지 않고 PDF 원본 표와 같은 행 단위로 복원됩니다.
+    - 어떤 수치·자격·연수·대수도 삭제하거나 변형하지 않습니다.
+    """
+    # 먼저 전체 행의 기준 열 수를 파악
+    parsed_entries: List[Tuple[str, List[str]]] = []
+    col_freq: Dict[int, int] = {}
+
+    for ln in table_lines:
+        s = ln.strip()
+        if not s:
+            continue
+        if PURE_BORDER_LINE_RE.match(s):
+            parsed_entries.append(("border", []))
+            continue
+        cells = _split_pipe_cells(ln)
+        if cells and all(re.fullmatch(r"[:\-\s─━]+", c or "-") for c in cells):
+            parsed_entries.append(("border", []))
+            continue
+        if any(c for c in cells):
+            parsed_entries.append(("data", cells))
+            col_freq[len(cells)] = col_freq.get(len(cells), 0) + 1
+
+    if not col_freq:
+        return []
+
+    target_cols = max(col_freq.items(), key=lambda kv: kv[1])[0]
+    # 데이터 행 사이에 실제 행 구분선이 몇 번 나오는지 계산 (헤더 구분선 1개 + 하단 테두리만 있는 2열 표 구분용)
+    data_indices = [idx for idx, (kind, _) in enumerate(parsed_entries) if kind == "data"]
+    inner_border_count = 0
+    if len(data_indices) >= 2:
+        first_d, last_d = data_indices[0], data_indices[-1]
+        inner_border_count = sum(
+            1 for idx in range(first_d + 1, last_d) if parsed_entries[idx][0] == "border"
+        )
+    has_row_dividers = inner_border_count >= 2
+
+    logical_rows: List[List[str]] = []
+    cur_row: Optional[List[str]] = None
+
+    for kind, cells in parsed_entries:
+        if kind == "border":
+            if cur_row and any(cur_row):
+                logical_rows.append(cur_row)
+            cur_row = None
+            continue
+
+        # 열 수 정규화
+        if len(cells) < target_cols:
+            cells = cells + [""] * (target_cols - len(cells))
+        elif len(cells) > target_cols:
+            cells = cells[: target_cols - 1] + [" ".join(cells[target_cols - 1 :]).strip()]
+
+        # 행별 테두리선이 없는 표(예: 2열 '안전검사 대상 | 관련 분야')는 첫 열이 비어 있을 때만 이전 행에 이어붙임
+        if not has_row_dividers:
+            if cur_row is not None and not cells[0]:
+                for ci in range(target_cols):
+                    cur_row[ci] = _append_cell_line(cur_row[ci], cells[ci])
+            else:
+                if cur_row and any(cur_row):
+                    logical_rows.append(cur_row)
+                cur_row = list(cells)
+        else:
+            # 행별 구분선이 있는 복합 표(3~5열): 0열에 새 번호(1, 2, 3...)가 나오면 새 논리 행 시작
+            is_new_numbered_row = (
+                cur_row is not None
+                and bool(cur_row[0].strip())
+                and bool(re.fullmatch(r"\d+\.?", cells[0].strip()))
+            )
+            if is_new_numbered_row:
+                logical_rows.append(cur_row)
+                cur_row = list(cells)
+            elif cur_row is None:
+                cur_row = list(cells)
+            else:
+                for ci in range(target_cols):
+                    cur_row[ci] = _append_cell_line(cur_row[ci], cells[ci])
+
+    if cur_row and any(cur_row):
+        logical_rows.append(cur_row)
+
+    return logical_rows
+
+
+def _split_inline_legal_clauses(text_val: str) -> List[str]:
+    """
+    한 줄에 붙어 있는 한국 법령 별표 항목(1. 공통사항, 2. 개별사항, 가.~자., 1)~9), 가)~라), 비고)을
+    가독성 좋은 줄 단위로 분리합니다. 원문 수치와 단어는 단 한 글자도 삭제하지 않습니다.
+    """
+    if not text_val:
+        return []
+    t = text_val.replace("\r\n", "\n")
+    # 주요 대항목(1. 공통사항, 2. 개별사항) 앞 줄바꿈
+    t = re.sub(r"(?<!\n)\s+(?=(?:1\.\s*공통사항|2\.\s*개별사항))", "\n", t)
+    # 가.~차. 목 앞 줄바꿈 (문장 중간 '가. 인력기준', '나. 시설' 등 분리)
+    t = re.sub(r"(?<!\n)\s+(?=[가나다라마바사아자차카타파하]\.\s+)", "\n", t)
+    # 1) ~ 15) 번호 항목 앞 줄바꿈
+    t = re.sub(r"(?<!\n)\s+(?=(?:[1-9]|1[0-5])\)\s+)", "\n", t)
+    # 가) ~ 자) 하위 항목 앞 줄바꿈
+    t = re.sub(r"(?<!\n)\s+(?=[가나다라마바사아자]\)\s+)", "\n", t)
+    # 비고 / ※ 앞 줄바꿈
+    t = re.sub(r"(?<!\n)\s+(?=(?:비고\s*[:\.]?|※\s*))", "\n", t)
+    return [ln.strip() for ln in t.splitlines() if ln.strip()]
+
+
+def _format_structured_clause_html(text_val: str, keyword: str) -> Tuple[str, int]:
+    """
+    별표·조문 텍스트를 한국 법령 계층(공통/개별사항 → 가.나.다. → 1)2)3) → 가)나) → 비고)에 맞춰
+    줄바꿈·들여쓰기 HTML과 안전한 검색어 하이라이트로 변환합니다.
+    """
+    clause_lines = _split_inline_legal_clauses(text_val)
+    parts: List[str] = []
+    total_hits = 0
+
+    for ln in clause_lines:
+        formatted, h = _format_inline_markdown_safe(ln, keyword)
+        total_hits += h
+
+        if re.match(r"^(?:1\.\s*공통사항|2\.\s*개별사항)", ln):
+            parts.append(f'<div class="annex-major-head">{formatted}</div>')
+        elif re.match(r"^[가나다라마바사아자차]\.\s*(?:인력기준|시설\s*및\s*장비기준|기타|일반기준)", ln):
+            parts.append(f'<div class="annex-sub-head">{formatted}</div>')
+        elif re.match(r"^(?:비고|※)", ln):
+            parts.append(f'<div class="annex-note-box">{formatted}</div>')
+        elif re.match(r"^[가나다라마바사아자]\)\s*", ln):
+            parts.append(f'<div class="annex-alpha-item">{formatted}</div>')
+        elif re.match(r"^\d+\)\s*", ln):
+            parts.append(f'<div class="annex-num-item">{formatted}</div>')
+        elif re.match(r"^[가나다라마바사아자차카타파하]\.\s*", ln):
+            parts.append(f'<div class="annex-sub-item">{formatted}</div>')
+        else:
+            parts.append(f'<div class="reg-para">{formatted}</div>')
+
+    return "\n".join(parts), total_hits
+
+
+def _is_rich_annex_card_table(header_row: List[str], body_rows: List[List[str]]) -> bool:
+    """
+    3~5열 별표(예: [별표 24] 2. 개별사항 — 번호 | 대상/항목 | 인력기준 | 시설 및 장비기준)처럼
+    각 셀에 장문의 항목(가.~자., 1)~3))이 들어 있어 표보다 카드형 2단 레이아웃이 훨씬 읽기 좋은지 판별합니다.
+    """
+    if len(header_row) < 3 or len(header_row) > 5 or not body_rows:
+        return False
+    header_joined = " ".join(header_row)
+    if any(k in header_joined for k in ("인력", "시설", "장비", "자격", "기준")):
+        return True
+    avg_len = sum(len(c) for r in body_rows for c in r) / max(1, sum(len(r) for r in body_rows))
+    return avg_len >= 45
+
+
+def _render_annex_cards_from_rows(
+    header_row: List[str],
+    body_rows: List[List[str]],
+    keyword: str,
+) -> Tuple[str, int]:
+    """
+    [별표 24]의 '2. 개별사항'(1~5: 크레인 등 / 프레스 등 / 압력용기 / 국소배기장치 / 종합안전검사기관) 같은
+    복합 별표 행을 PDF 스타일 카드(항목 헤더 + 2단 인력기준 / 시설·장비기준 패널)로 렌더링합니다.
+    """
+    cards_html: List[str] = []
+    total_hits = 0
+    num_cols = len(header_row)
+
+    for row_idx, row in enumerate(body_rows, start=1):
+        padded = row + [""] * (num_cols - len(row))
+
+        # 0열이 번호(1, 2, 3...)이고 1열이 항목명인 경우 합쳐서 카드 제목으로 구성
+        if num_cols >= 4 and re.fullmatch(r"\d+\.?", padded[0].strip()):
+            card_title_raw = f"{padded[0].strip().rstrip('.')}. {padded[1].strip()}"
+            pane_start_col = 2
+        else:
+            card_title_raw = padded[0].strip() or f"항목 {row_idx}"
+            pane_start_col = 1
+
+        title_html, h_t = _format_inline_markdown_safe(card_title_raw, keyword)
+        total_hits += h_t
+
+        panes_html: List[str] = []
+        for ci in range(pane_start_col, num_cols):
+            col_name = header_row[ci].strip() or f"기준 {ci}"
+            cell_val = padded[ci].strip()
+            if not cell_val:
+                continue
+            pane_icon = "👷" if "인력" in col_name else ("🔧" if ("시설" in col_name or "장비" in col_name) else "📋")
+            col_title_html, h_c = _format_inline_markdown_safe(col_name, keyword)
+            body_html, h_b = _format_structured_clause_html(cell_val, keyword)
+            total_hits += h_c + h_b
+            panes_html.append(
+                f'<div class="annex-card-pane">'
+                f'<div class="annex-pane-title">{pane_icon} {col_title_html}</div>'
+                f"{body_html}"
+                f"</div>"
+            )
+
+        if panes_html:
+            cards_html.append(
+                f'<div class="annex-card">'
+                f'<div class="annex-card-head">{title_html}</div>'
+                f'<div class="annex-card-grid">{"".join(panes_html)}</div>'
+                f"</div>"
+            )
+
+    return "\n".join(cards_html), total_hits
+
+
+def _render_pipe_block_html(table_lines: List[str], keyword: str) -> Tuple[str, int]:
+    """
+    연속된 ASCII/파이프 표 행을 논리 행 단위로 병합한 뒤:
+    - 복합 3~5열 별표(예: 인력기준 / 시설·장비기준) → PDF 스타일 구조화 카드(.annex-card)
+    - 2열 표(예: 안전검사 대상 | 관련 분야) 및 정형 2~8열 표 → 깔끔한 HTML 표(.reg-table)
+    - 비정형 ASCII 도식 → 고정폭 스크롤 박스(.reg-ascii-box)
+    """
+    rows = _merge_logical_pipe_rows(table_lines)
+    if not rows:
+        return "", 0
+
+    max_cols = max(len(r) for r in rows)
+    min_cols = min(len(r) for r in rows)
+
+    if 2 <= max_cols <= 8 and (max_cols - min_cols) <= 2 and len(rows) >= 2:
+        header_cells = rows[0] + [""] * (max_cols - len(rows[0]))
+        body_rows = rows[1:]
+
+        # [별표 24] 2. 개별사항 같은 장문 3~5열 별표 → PDF 스타일 카드(항목명 + 인력기준/시설·장비기준)
+        if _is_rich_annex_card_table(header_cells, body_rows):
+            return _render_annex_cards_from_rows(header_cells, body_rows, keyword)
+
+        # 2열 표(안전검사 대상 | 관련 분야 등) 및 일반 정형 표 → HTML 표
+        total_hits = 0
+        thead_tds = []
+        for cell in header_cells:
+            c_html, h = _format_inline_markdown_safe(cell, keyword)
+            total_hits += h
+            thead_tds.append(f"<th>{c_html}</th>")
+
+        tbody_trs = []
+        for r in body_rows:
+            padded = r + [""] * (max_cols - len(r))
+            tds = []
+            for ci, cell in enumerate(padded):
+                if "\n" in cell or CLAUSE_MARKER_START_RE.search(cell):
+                    c_html, h = _format_structured_clause_html(cell, keyword)
+                else:
+                    c_html, h = _format_inline_markdown_safe(cell, keyword)
+                total_hits += h
+                cell_tag = f"<td><strong>{c_html}</strong></td>" if (max_cols == 2 and ci == 0) else f"<td>{c_html}</td>"
+                tds.append(cell_tag)
+            tbody_trs.append("<tr>" + "".join(tds) + "</tr>")
+
+        table_html = (
+            '<div class="reg-table-wrap"><table class="reg-table">'
+            f"<thead><tr>{''.join(thead_tds)}</tr></thead>"
+            f"<tbody>{''.join(tbody_trs)}</tbody>"
+            "</table></div>"
+        )
+        return table_html, total_hits
+
+    # 비정형/복잡한 ASCII 별표·서식 → 순수 테두리 clutter만 정리한 뒤 고정폭 스크롤 박스 출력
+    clean_ascii_lines = [ln.rstrip() for ln in table_lines if not PURE_BORDER_LINE_RE.match(ln.strip())]
+    ascii_text = "\n".join(clean_ascii_lines)
+    hl_ascii, hits = _escape_and_highlight_plain(ascii_text, keyword)
+    return f'<pre class="reg-ascii-box">{hl_ascii}</pre>', hits
+
+
+def _restore_smashed_ascii_newlines(raw_text: str) -> str:
+    """이전 저장본에서 한 줄로 뭉쳐 있던 ASCII 박스선(┌, ├, └ 등)을 줄바꿈 복원해 표로 정리할 수 있게 만듭니다."""
+    if not raw_text or not ASCII_BOX_CHARS_RE.search(raw_text):
+        return raw_text or ""
+    restored = re.sub(r"(?<!\n)\s*([┌├└┏┣┗╔╠╚][─━═┬┴┼┳┻╋╦╩╬]{2,})", r"\n\1", raw_text)
+    restored = re.sub(r"([┐┤┘┓┫┛╗╣╝])\s*(?=[^\n])", r"\1\n", restored)
+    return restored
+
+
+CAS_NUMBER_RE = re.compile(r"\b\d{2,7}-\d{2}-\d\b")
+ANNEX13_QTY_HINT_RE = re.compile(r"(?:제조|취급|저장|^\s*\d[\d,]*(?:\s*kg)?\s*$)")
+
+
+def _is_annex13_section(raw_text: str) -> bool:
+    """
+    텍스트가 '산업안전보건법 시행령 [별표 13] 유해·위험물질 규정량(제43조제1항 관련)'
+    단일 섹션인지 정확히 판별합니다. (별표 24 등 다른 별표와 절대 충돌하지 않도록 엄격 조건 적용)
+    """
+    if not raw_text:
+        return False
+    # 전체 법령(조문 + 여러 별표 묶음)이 통째로 들어온 경우는 단일 별표 13 분기 제외
+    if "## 전체 조문 원문" in raw_text:
+        return False
+    head = raw_text[:450]
+    if re.search(r"유해[·ㆍ\s]*위험물질\s*규정량", head):
+        return True
+    if re.search(r"별표\s*13\b", head) and (
+        "규정량" in raw_text or "제43조제1항" in raw_text or "인화성 가스" in raw_text
+    ):
+        return True
+    return False
+
+
+def _split_annex13_parts(raw_text: str) -> Tuple[List[str], str, str]:
+    """
+    [별표 13] 원문을 (상단 제목/링크 줄 목록, 1~51번 물질 표 영역, 비고 1~8번 영역)으로 깔끔히 분리합니다.
+    """
+    text_norm = _restore_smashed_ascii_newlines(raw_text)
+    lines = text_norm.splitlines()
+
+    header_lines: List[str] = []
+    body_start = 0
+    for idx, ln in enumerate(lines):
+        s = ln.strip()
+        if not s:
+            body_start = idx + 1
+            continue
+        if s.startswith("#") or s.startswith("- 파일 바로가기") or s.startswith("- **"):
+            header_lines.append(ln)
+            body_start = idx + 1
+            continue
+        break
+
+    rest_lines = lines[body_start:]
+    rest_text = "\n".join(rest_lines)
+
+    # '비고' 시작 위치 찾기 (표 아래에 등장하는 비고 1~8번 영역 분리)
+    note_split_idx: Optional[int] = None
+    for idx, ln in enumerate(rest_lines):
+        cleaned_ln = _clean_cell_box_artifacts(ln).strip()
+        if re.match(r"^(?:\[?\s*비\s*고\s*\]?)\s*[:.]?(?:\s+1\.\s*.*)?$", cleaned_ln):
+            note_split_idx = idx
+            break
+
+    if note_split_idx is not None:
+        table_text = "\n".join(rest_lines[:note_split_idx]).strip()
+        notes_text = "\n".join(rest_lines[note_split_idx:]).strip()
+    else:
+        # 줄바꿈 없이 본문 끝에 '비고 1. "인화성 가스"' 형태로 붙어 있는 경우도 분리
+        inline_m = re.search(r"(?:^|\s)(비\s*고\s*[:.]?\s*(?:\n\s*)?1\.\s*)", rest_text)
+        if inline_m:
+            table_text = rest_text[: inline_m.start()].strip()
+            notes_text = rest_text[inline_m.start() :].strip()
+        else:
+            table_text = rest_text.strip()
+            notes_text = ""
+
+    return header_lines, table_text, notes_text
+
+
+def _merge_annex13_cas(existing: str, addition: str) -> str:
+    """여러 줄에 나뉜 CAS번호(쉼표 구분 포함)를 원본 숫자 훼손 없이 자연스럽게 이어 붙입니다."""
+    add = addition.strip()
+    if not add or add == "-":
+        return existing
+    if not existing or existing == "-":
+        return add
+    if existing.endswith(",") or add.startswith(","):
+        return f"{existing.rstrip(', ')}, {add.lstrip(', ')}"
+    if CAS_NUMBER_RE.search(existing) and CAS_NUMBER_RE.search(add):
+        return f"{existing}, {add}"
+    return f"{existing} {add}"
+
+
+def _merge_annex13_qty(existing: str, addition: str) -> str:
+    """1·2번 취급·저장 규정량(예: 제조·취급: 5,000 + (저장: 200,000))을 원본 수치 그대로 이어 붙입니다."""
+    add = addition.strip()
+    if not add:
+        return existing
+    if not existing:
+        return add
+    if add.startswith("("):
+        return f"{existing}\n{add}"
+    return f"{existing} {add}"
+
+
+def _parse_annex13_substance_rows(table_text: str) -> List[Dict[str, str]]:
+    """
+    [별표 13] 유해·위험물질 표(1~51번)를 파싱해
+    [{'num': 번호, 'name': 유해·위험물질, 'cas': CAS번호, 'qty': 규정량(kg)}, ...] 리스트로 반환합니다.
+    - 1·2번 취급·저장 규정량, 다중 CAS번호 줄바꿈, 8열 좌우 병렬 표, 일부 누락·순서 어긋남 모두 안전 처리
+    - 원본 번호, 물질명, CAS번호, 규정량(kg) 수치는 절대 임의로 수정하지 않습니다.
+    """
+    if not table_text:
+        return []
+
+    rows: List[Dict[str, str]] = []
+    raw_lines = table_text.splitlines()
+
+    def _is_header_cells(cells: List[str]) -> bool:
+        joined = "".join(cells)
+        return ("번호" in joined and ("물질" in joined or "규정량" in joined or "규정수량" in joined)) or (
+            "유해" in joined and "규정량" in joined
+        )
+
+    def _process_4col_chunk(chunk: List[str]) -> None:
+        """정규화된 3~4열 셀 묶음을 rows에 추가하거나 직전 행의 연속 줄로 병합합니다."""
+        nonlocal rows
+        cleaned = [c.strip() for c in chunk]
+        if not any(cleaned) or _is_header_cells(cleaned):
+            return
+
+        # 3열로 내려온 경우 (예: 1·2번에서 CAS열이 생략/병합되어 [번호, 물질명, 규정량]으로 온 경우)
+        if len(cleaned) == 3:
+            c0, c1, c2 = cleaned
+            if re.fullmatch(r"\d{1,2}\.?", c0):
+                if CAS_NUMBER_RE.search(c2) and not ANNEX13_QTY_HINT_RE.search(c2):
+                    num, name, cas, qty = c0.rstrip("."), c1, c2, ""
+                else:
+                    num, name, cas, qty = c0.rstrip("."), c1, "", c2
+                rows.append({"num": num, "name": name, "cas": cas, "qty": qty})
+                return
+            # 번호 없는 3열 연속 줄 → 직전 행에 스마트 병합
+            if rows:
+                prev = rows[-1]
+                for seg in cleaned:
+                    if not seg:
+                        continue
+                    if CAS_NUMBER_RE.search(seg) or re.fullmatch(r"[\d,\-\s]+", seg) and "-" in seg:
+                        prev["cas"] = _merge_annex13_cas(prev["cas"], seg)
+                    elif ANNEX13_QTY_HINT_RE.search(seg) or seg.startswith("(저장"):
+                        prev["qty"] = _merge_annex13_qty(prev["qty"], seg)
+                    else:
+                        prev["name"] = _append_cell_line(prev["name"], seg)
+            return
+
+        # 4열 이상인 경우
+        c0 = cleaned[0]
+        c1 = cleaned[1] if len(cleaned) > 1 else ""
+        c2 = cleaned[2] if len(cleaned) > 2 else ""
+        c3 = " ".join(cleaned[3:]).strip() if len(cleaned) > 3 else ""
+
+        # 새 번호 행(1 ~ 99) 시작
+        if re.fullmatch(r"\d{1,2}\.?", c0):
+            # 간혹 1·2번에서 c2에 '제조·취급: 5,000...'이 들어가고 c3가 빈 경우 보정
+            if not c3 and c2 and (ANNEX13_QTY_HINT_RE.search(c2) and not CAS_NUMBER_RE.search(c2)):
+                c3, c2 = c2, ""
+            rows.append({"num": c0.rstrip("."), "name": c1, "cas": c2, "qty": c3})
+            return
+
+        # 번호가 없는 연속 줄 (긴 물질명, 여러 줄 CAS번호, (저장: 200,000) 등) → 직전 행에 병합
+        if rows:
+            prev = rows[-1]
+            if c0 and not re.fullmatch(r"[-─]+", c0):
+                # c0에 우연히 물질명 조각이 밀려 들어온 경우 보존
+                prev["name"] = _append_cell_line(prev["name"], c0)
+            if c1:
+                if CAS_NUMBER_RE.search(c1) and not re.search(r"[가-힣]", c1):
+                    prev["cas"] = _merge_annex13_cas(prev["cas"], c1)
+                else:
+                    prev["name"] = _append_cell_line(prev["name"], c1)
+            if c2:
+                if (ANNEX13_QTY_HINT_RE.search(c2) or c2.startswith("(저장")) and not CAS_NUMBER_RE.search(c2):
+                    prev["qty"] = _merge_annex13_qty(prev["qty"], c2)
+                else:
+                    prev["cas"] = _merge_annex13_cas(prev["cas"], c2)
+            if c3:
+                if CAS_NUMBER_RE.search(c3) and not ANNEX13_QTY_HINT_RE.search(c3):
+                    prev["cas"] = _merge_annex13_cas(prev["cas"], c3)
+                else:
+                    prev["qty"] = _merge_annex13_qty(prev["qty"], c3)
+
+    # [전략 1] 파이프(| / │) 기반 행 파싱
+    pipe_lines = [ln for ln in raw_lines if not PURE_BORDER_LINE_RE.match(ln.strip())]
+    has_pipes = any(("│" in ln or "|" in ln) for ln in pipe_lines)
+
+    if has_pipes:
+        for ln in pipe_lines:
+            s = ln.strip()
+            if not s:
+                continue
+            if "│" in s or "|" in s:
+                cells = _split_pipe_cells(s)
+                if not cells or all(re.fullmatch(r"[:\-\s─━]*", c) for c in cells):
+                    continue
+                # 좌·우 2단 병렬 8열 표(4열 + 4열) 대응
+                if len(cells) == 8:
+                    _process_4col_chunk(cells[:4])
+                    _process_4col_chunk(cells[4:8])
+                elif len(cells) >= 3:
+                    _process_4col_chunk(cells)
+                elif len(cells) == 2 and rows:
+                    # 2조각 연속 줄(예: [CAS 계속, 규정량 계속] 또는 [물질명 계속, CAS 계속])
+                    _process_4col_chunk(["", cells[0], cells[1], ""])
+            elif rows:
+                # 파이프 없이 단독 줄로 떨어진 연속 텍스트(예: (저장: 200,000), 추가 CAS번호)
+                if CAS_NUMBER_RE.search(s) and not re.search(r"[가-힣]", s):
+                    rows[-1]["cas"] = _merge_annex13_cas(rows[-1]["cas"], s)
+                elif "(저장" in s or "제조" in s or "취급" in s:
+                    rows[-1]["qty"] = _merge_annex13_qty(rows[-1]["qty"], s)
+                elif len(s) <= 45 and not re.match(r"^[0-9]+\.\s", s):
+                    rows[-1]["name"] = _append_cell_line(rows[-1]["name"], s)
+
+    # [전략 2] 파이프가 없거나 1차 파싱이 0건일 때 평문 텍스트에서 번호·CAS·규정량 추출 폴백
+    if not rows:
+        flat_lines = [re.sub(r"\s+", " ", _clean_cell_box_artifacts(ln)).strip() for ln in pipe_lines]
+        joined_plain = "\n".join([ln for ln in flat_lines if ln])
+        # 줄 시작 또는 공백 뒤 '번호 물질명 ...' 패턴으로 분할
+        item_chunks = re.split(r"(?m)(?=^\s*\d{1,2}\s+(?:인화성|[가-힣A-Za-z]))", joined_plain)
+        for chunk in item_chunks:
+            chunk = re.sub(r"\s+", " ", chunk).strip()
+            m_num = re.match(r"^(\d{1,2})\s+(.+)$", chunk)
+            if not m_num:
+                continue
+            num_str, rest = m_num.group(1), m_num.group(2).strip()
+            if int(num_str) < 1 or int(num_str) > 99:
+                continue
+
+            # 규정량 추출 (1·2번 취급·저장 형식 우선, 그 외 끝의 숫자)
+            qty_str = ""
+            m_special_qty = re.search(r"(제조[·ㆍ]?취급\s*[:：]?\s*[\d,]+\s*\(\s*저장\s*[:：]?\s*[\d,]+\s*\))", rest)
+            if m_special_qty:
+                qty_str = m_special_qty.group(1)
+                rest = (rest[: m_special_qty.start()] + " " + rest[m_special_qty.end() :]).strip()
+            else:
+                m_tail_qty = re.search(r"\b(\d{1,3}(?:,\d{3})+|\d{2,6})\s*$", rest)
+                if m_tail_qty:
+                    qty_str = m_tail_qty.group(1)
+                    rest = rest[: m_tail_qty.start()].strip()
+
+            # 모든 CAS번호 추출 (원본 순서 그대로 쉼표 연결)
+            cas_list = CAS_NUMBER_RE.findall(rest)
+            cas_str = ", ".join(cas_list)
+            name_str = CAS_NUMBER_RE.sub("", rest)
+            name_str = re.sub(r"[,;\s]+$", "", re.sub(r"\s{2,}", " ", name_str)).strip(" ,;")
+            if name_str or qty_str or cas_str:
+                rows.append({"num": num_str, "name": name_str, "cas": cas_str, "qty": qty_str})
+
+    # 최종 정리: 빈 CAS는 '-' 표기, 1·2번 규정량 보기 좋게 유지(숫자 무수정)
+    cleaned_rows: List[Dict[str, str]] = []
+    for r in rows:
+        name = re.sub(r"\s+", " ", r.get("name", "")).strip()
+        cas = re.sub(r"\s*,\s*", ", ", r.get("cas", "")).strip(" ,")
+        qty = r.get("qty", "").strip()
+        if not name and not cas and not qty:
+            continue
+        cleaned_rows.append(
+            {
+                "num": r.get("num", "").strip(),
+                "name": name or "-",
+                "cas": cas or "-",
+                "qty": qty or "-",
+            }
+        )
+    return cleaned_rows
+
+
+def _render_annex13_notes_html(notes_text: str, keyword: str) -> Tuple[str, int]:
+    """
+    [별표 13] 하단 '비고' 영역(1~8번, 7번 가·나목 산식 및 C/T 설명 포함)을
+    물질 표와 분리된 독립 비고 섹션 HTML로 깔끔하게 줄바꿈해 렌더링합니다.
+    """
+    if not notes_text or not notes_text.strip():
+        return "", 0
+
+    cleaned_lines = []
+    for ln in notes_text.splitlines():
+        if PURE_BORDER_LINE_RE.match(ln.strip()):
+            continue
+        c = _clean_cell_box_artifacts(ln)
+        if c:
+            cleaned_lines.append(c)
+
+    joined = "\n".join(cleaned_lines)
+    # 맨 앞 '비고' 라벨 분리
+    joined = re.sub(r"^\s*\[?\s*비\s*고\s*\]?\s*[:.]?\s*", "", joined).strip()
+    if not joined:
+        return "", 0
+
+    # 1.~8. 번호 항목, 가./나. 하위 목, 산식(R = ...), C/T 설명 앞 줄바꿈 정리 (원문 무수정)
+    joined = re.sub(r"(?<!\n)\s+(?=[1-9]\.\s+)", "\n", joined)
+    joined = re.sub(r"(?<!\n)\s+(?=[가나다라]\.\s+)", "\n", joined)
+    joined = re.sub(r"(?<!\n)\s+(?=(?:R\s*=|단,\s*C|여기서\s*C|C\s*[:：=]|T\s*[:：=]))", "\n", joined)
+
+    html_parts: List[str] = ['<div class="annex13-notes-title">📌 비고 (적용 기준 및 합산 산식)</div>']
+    total_hits = 0
+
+    for ln in [x.strip() for x in joined.splitlines() if x.strip()]:
+        ln_html, h = _format_inline_markdown_safe(ln, keyword)
+        total_hits += h
+
+        if re.match(r"^(?:R\s*=|C\d*\s*/\s*T\d*)", ln):
+            html_parts.append(f'<div class="annex13-formula-box">{ln_html}</div>')
+        elif re.match(r"^[가나다라]\.\s*", ln) or re.match(r"^(?:[CT]\d*\s*[:：=]|여기서\s*[CT]|단,\s*)", ln):
+            html_parts.append(f'<div class="annex13-note-sub">{ln_html}</div>')
+        elif re.match(r"^\d+\.\s*", ln):
+            html_parts.append(f'<div class="annex13-note-item"><strong>{ln_html}</strong></div>' if len(ln) < 30 else f'<div class="annex13-note-item">{ln_html}</div>')
+        else:
+            html_parts.append(f'<div class="annex13-note-item">{ln_html}</div>')
+
+    return f'<div class="annex13-notes-section">{"".join(html_parts)}</div>', total_hits
+
+
+def _try_render_annex13_html(
+    raw_text: str,
+    keyword: str = "",
+    wrap_scroll_box: bool = True,
+) -> Tuple[Optional[str], int]:
+    """
+    [별표 13] 유해·위험물질 규정량 전용 HTML 렌더러입니다.
+    - 상단 제목(차분한 크기) + PDF/HWP 링크 + 정돈된 4열 표(번호 | 유해·위험물질 | CAS번호 | 규정량(kg)) + 분리된 비고(1~8번)
+    - 파싱된 물질 행이 0건이면 None을 반환해 기본 렌더러로 안전하게 폴백합니다.
+    """
+    header_lines, table_text, notes_text = _split_annex13_parts(raw_text)
+    substance_rows = _parse_annex13_substance_rows(table_text)
+    if not substance_rows:
+        return None, 0
+
+    blocks: List[str] = []
+    total_hits = 0
+
+    # 1) 상단 제목 및 파일 바로가기 링크
+    for ln in header_lines:
+        s = ln.strip()
+        if s.startswith("### "):
+            txt_h, h = _format_inline_markdown_safe(s[4:].strip(), keyword)
+            total_hits += h
+            blocks.append(f'<div class="reg-h3">{txt_h}</div>')
+        elif s.startswith("## "):
+            txt_h, h = _format_inline_markdown_safe(s[3:].strip(), keyword)
+            total_hits += h
+            blocks.append(f'<div class="reg-h2">{txt_h}</div>')
+        elif s.startswith("# "):
+            txt_h, h = _format_inline_markdown_safe(s[2:].strip(), keyword)
+            total_hits += h
+            blocks.append(f'<div class="reg-h1">{txt_h}</div>')
+        elif s.startswith("- "):
+            txt_h, h = _format_inline_markdown_safe(s[2:].strip(), keyword)
+            total_hits += h
+            blocks.append(f'<div class="reg-para">• {txt_h}</div>')
+
+    blocks.append(f'<div class="annex-major-head">🧪 유해·위험물질 규정량 표 (확인된 항목 {len(substance_rows)}건)</div>')
+
+    # 2) 정돈된 4열 표: 번호 | 유해·위험물질 | CAS번호 | 규정량(kg)
+    trs: List[str] = []
+    for row in substance_rows:
+        num_h, h0 = _format_inline_markdown_safe(row["num"], keyword)
+        name_h, h1 = _format_inline_markdown_safe(row["name"], keyword)
+        cas_h, h2 = _format_inline_markdown_safe(row["cas"], keyword)
+        qty_lines = [q.strip() for q in row["qty"].splitlines() if q.strip()]
+        qty_parts = []
+        h3 = 0
+        for ql in qty_lines:
+            qh, hq = _format_inline_markdown_safe(ql, keyword)
+            h3 += hq
+            qty_parts.append(qh)
+        qty_h = "<br/>".join(qty_parts) if qty_parts else "-"
+        total_hits += h0 + h1 + h2 + h3
+        trs.append(f"<tr><td>{num_h}</td><td>{name_h}</td><td>{cas_h}</td><td>{qty_h}</td></tr>")
+
+    table_html = (
+        '<div class="reg-table-wrap">'
+        '<table class="reg-table annex13-table">'
+        '<thead><tr><th>번호</th><th>유해·위험물질</th><th>CAS번호</th><th>규정량(kg)</th></tr></thead>'
+        f"<tbody>{''.join(trs)}</tbody>"
+        "</table></div>"
+    )
+    blocks.append(table_html)
+
+    # 3) 분리된 '비고' 영역 (1~8번, 7번 산식 및 C/T 설명)
+    if notes_text:
+        notes_html, h_notes = _render_annex13_notes_html(notes_text, keyword)
+        total_hits += h_notes
+        if notes_html:
+            blocks.append(notes_html)
+
+    inner = "\n".join(blocks)
+    if wrap_scroll_box:
+        return f'<div class="reg-scroll-box">{inner}</div>', total_hits
+    return inner, total_hits
+
+
+def _render_formatted_regulation_html(
+    raw_text: str,
+    keyword: str = "",
+    wrap_scroll_box: bool = True,
+) -> Tuple[str, int]:
+    """
+    저장된 법령·별표·KOSHA GUIDE 원문을 모바일/PC에서 PDF처럼 깔끔하게 읽을 수 있는 안전한 HTML로 변환합니다.
+    0) [별표 13] 유해·위험물질 규정량 전용 분기(4열 표 + 비고 1~8번 분리) 우선 적용
+    1) 깨진 ASCII 박스선 제거 및 논리 행 병합 → 2열 표 / PDF 스타일 카드(인력기준·시설장비기준) / 고정폭 스크롤 박스
+    2) 공통사항(1. 공통사항, 가.~다., 1)~3), 가)~나), 비고) 자동 줄바꿈·들여쓰기 구조화
+    3) 제목 크기를 차분한 계층(1.2rem / 1.12rem / 1.04rem)으로 축소
+    4) HTML 이스케이프 후 <mark> 검색어 하이라이트 안전 적용
+    """
+    if not raw_text:
+        return '<div class="reg-scroll-box">(표시할 본문 내용이 없습니다.)</div>', 0
+
+    # [전용 분기] 산업안전보건법 시행령 [별표 13] 유해·위험물질 규정량
+    if _is_annex13_section(raw_text):
+        annex13_html, annex13_hits = _try_render_annex13_html(
+            raw_text,
+            keyword=keyword,
+            wrap_scroll_box=wrap_scroll_box,
+        )
+        if annex13_html:
+            return annex13_html, annex13_hits
+
+    text_norm = _restore_smashed_ascii_newlines(raw_text)
+    lines = text_norm.splitlines()
+    html_blocks: List[str] = []
+    total_hits = 0
+    i = 0
+    n = len(lines)
+
+    while i < n:
+        line = lines[i]
+        stripped = line.strip()
+
+        if not stripped:
+            i += 1
+            continue
+
+        # 1) 순수 ASCII 박스선 / 구분선 줄 처리
+        if PURE_BORDER_LINE_RE.match(stripped):
+            if stripped in ("---", "***", "___"):
+                html_blocks.append('<hr class="reg-hr"/>')
+            i += 1
+            continue
+
+        # 2) 파이프/ASCII 표 블록 묶음 처리 (논리 행 병합 + 2열 표 / 개별사항 카드 변환)
+        next_has_single_pipe = (i + 1 < n) and _is_pipe_table_line(lines[i + 1], allow_single_pipe=True)
+        starts_table = (
+            _is_pipe_table_line(line)
+            or ASCII_BOX_CHARS_RE.search(line)
+            or (_is_pipe_table_line(line, allow_single_pipe=True) and next_has_single_pipe)
+        )
+        if starts_table:
+            block_lines: List[str] = []
+            while i < n:
+                cur = lines[i]
+                cur_s = cur.strip()
+                if not cur_s:
+                    break
+                if (
+                    _is_pipe_table_line(cur, allow_single_pipe=True)
+                    or PURE_BORDER_LINE_RE.match(cur_s)
+                    or ASCII_BOX_CHARS_RE.search(cur)
+                ):
+                    block_lines.append(cur)
+                    i += 1
+                else:
+                    break
+            tbl_html, h = _render_pipe_block_html(block_lines, keyword)
+            total_hits += h
+            if tbl_html:
+                html_blocks.append(tbl_html)
+            continue
+
+        # 3) 제목 계층 (# / ## / ###) → 차분한 크기(1.2rem / 1.12rem / 1.04rem)
+        if stripped.startswith("### "):
+            h_txt, h = _format_inline_markdown_safe(stripped[4:].strip(), keyword)
+            total_hits += h
+            html_blocks.append(f'<div class="reg-h3">{h_txt}</div>')
+            i += 1
+            continue
+        if stripped.startswith("## "):
+            h_txt, h = _format_inline_markdown_safe(stripped[3:].strip(), keyword)
+            total_hits += h
+            html_blocks.append(f'<div class="reg-h2">{h_txt}</div>')
+            i += 1
+            continue
+        if stripped.startswith("# "):
+            h_txt, h = _format_inline_markdown_safe(stripped[2:].strip(), keyword)
+            total_hits += h
+            html_blocks.append(f'<div class="reg-h1">{h_txt}</div>')
+            i += 1
+            continue
+
+        # 4) 일반 조문·별표 본문 (공통사항/개별사항/가.나.다./1)2)3)/비고 자동 계층 정리)
+        if stripped.startswith("- ") or stripped.startswith("* "):
+            body_html, h = _format_inline_markdown_safe(stripped[2:].strip(), keyword)
+            total_hits += h
+            html_blocks.append(f'<div class="reg-para">• {body_html}</div>')
+        else:
+            clause_html, h = _format_structured_clause_html(stripped, keyword)
+            total_hits += h
+            html_blocks.append(clause_html)
+        i += 1
+
+    inner_html = "\n".join(html_blocks)
+    if wrap_scroll_box:
+        return f'<div class="reg-scroll-box">{inner_html}</div>', total_hits
+    return inner_html, total_hits
+
+
+# ------------------------------------------------------------------------------
+# [블록 10] 메인 화면 구성 (3개 탭: 빠른 검색 / 신규 법규 검토 / Neon 저장 이력)
+# 비유: 로그인 도어락을 열고 들어온 뒤 실제 현장 검색·교차검토·이력관리를 수행하는 작업실입니다.
+# ------------------------------------------------------------------------------
+def render_main_app() -> None:
+    # 1번 탭에서 [이 키워드로 현장 법규 검토 이어가기]를 눌렀을 때 2번 탭 입력란을 미리 채워둡니다.
+    if "pending_review_keyword" in st.session_state:
+        carried_kw = st.session_state.pop("pending_review_keyword")
+        st.session_state["review_chemical_input"] = carried_kw
+        st.session_state["review_prefill_notice"] = carried_kw
+
+    col_head, col_out = st.columns([4, 1.3])
+    with col_head:
+        st.markdown('<h3 class="app-header-title">🧪 공공데이터 화공안전 법규 검토</h3>', unsafe_allow_html=True)
+        st.caption("국가법령정보센터 · KOSHA Guide 원문 기반 · Neon DB 연동")
+    with col_out:
+        if st.button("🚪 로그아웃", use_container_width=True):
+            for k in list(st.session_state.keys()):
+                del st.session_state[k]
+            st.rerun()
+
+    # 사이드바(모바일 좌측 상단에서 열림): 모델 선택 및 API 연동 상태 확인
+    with st.sidebar:
+        st.header("⚙️ 엔진 및 API 상태")
+        default_model = get_secret("GEMINI_MODEL", "gemini-2.5-flash")
+        model_choices = ["gemini-2.5-flash", "gemini-2.5-pro", "gemini-2.0-flash"]
+        if default_model not in model_choices:
+            model_choices.insert(0, default_model)
+
+        selected_model = st.selectbox("Gemini 모델", model_choices, index=model_choices.index(default_model))
+
+        st.divider()
+        law_ok = bool(get_secret("LAW_API_OC") and "여기에_" not in get_secret("LAW_API_OC"))
+        kosha_ok = bool(get_secret("DATA_GO_KR_API_KEY") and "여기에_" not in get_secret("DATA_GO_KR_API_KEY"))
+        st.markdown(f"- 국가법령정보센터 API: {'🟢 설정됨' if law_ok else '🟡 미설정(직접검색 표기)'}")
+        st.markdown(f"- 공공데이터포털 KOSHA API: {'🟢 설정됨' if kosha_ok else '🟡 미설정(공개검색 폴백)'}")
+        st.markdown("- Neon PostgreSQL DB: 🟢 설정됨")
+
+    # 탭 순서: 1. 빠른 법령·지침 검색(기본 탭) / 2. 신규 법규 검토 / 3. 저장된 원문 보관함 / 4. Neon 저장 이력
+    tab_quick, tab_review, tab_vault, tab_history = st.tabs(
+        ["🔎 빠른 법령·지침 검색", "🔍 신규 법규 검토", "📚 저장된 원문 보관함", "🗂️ Neon 저장 이력"]
+    )
+
+    # ==========================================================================
+    # [탭 1] 빠른 법령·지침 검색 (단일 키워드 · 공공 API 즉시 조회 · AI 토큰 절약)
+    # ==========================================================================
+    with tab_quick:
+        st.markdown("#### 🔎 키워드 1개로 원문 바로 찾기")
+        st.caption("검색 시 Gemini AI를 호출하지 않고, 공공 API에서 실시간 조회된 실제 원문 목록만 먼저 보여줍니다.")
+
+        with st.form("quick_search_form"):
+            quick_keyword = st.text_input(
+                "검색 키워드 *",
+                placeholder="예: 톨루엔, 방폭, 국소배기장치, 공정안전보고서",
+            )
+            st.markdown("**검색 대상 선택**")
+            col_f1, col_f2 = st.columns(2)
+            with col_f1:
+                filter_law = st.checkbox(
+                    "국가법령정보센터 Open API (산안법·화관법·위험물안전관리법 및 시행령·시행규칙)",
+                    value=True,
+                )
+            with col_f2:
+                filter_kosha = st.checkbox(
+                    "공공데이터포털 KOSHA Guide API (안전보건기술지침 · category=7 전용)",
+                    value=True,
+                )
+            filter_byl = st.checkbox(
+                "국가법령정보센터 별표·서식 (법령·행정규칙 전용 검색: licbyl·admbyl)",
+                value=True,
+            )
+
+            quick_submitted = st.form_submit_button(
+                "🔎 공공데이터 즉시 조회 (AI 미사용)",
+                type="primary",
+                use_container_width=True,
+            )
+
+        if quick_submitted:
+            if not quick_keyword.strip():
+                st.warning("검색 키워드를 입력해 주세요. (예: 톨루엔, 방폭, 국소배기장치)")
+            elif not filter_law and not filter_byl and not filter_kosha:
+                st.warning("검색 대상을 최소 1개 이상 선택해 주세요.")
+            else:
+                q_progress = st.empty()
+                try:
+                    result_bundle = quick_search_public_sources(
+                        keyword=quick_keyword.strip(),
+                        include_law=filter_law,
+                        include_byl=filter_byl,
+                        include_kosha=filter_kosha,
+                        kosha_category=KOSHA_GUIDE_CATEGORY_CODE,
+                        progress_callback=lambda msg: q_progress.info(msg),
+                    )
+                    q_progress.empty()
+                    st.session_state["quick_search_result"] = result_bundle
+                    st.session_state["quick_search_ai_summary"] = None
+                except Exception as q_err:
+                    q_progress.empty()
+                    st.error(f"❌ 빠른 검색 중 오류가 발생했습니다: {mask_sensitive_text(q_err)}")
+
+        # 빠른 검색 결과 렌더링
+        q_res = st.session_state.get("quick_search_result")
+        if q_res:
+            q_kw = q_res["keyword"]
+            q_items: List[Dict[str, Any]] = q_res["items"]
+            q_errors: List[str] = q_res["errors"]
+            q_logs: List[str] = q_res["logs"]
+            q_debug: List[Dict[str, Any]] = q_res.get("debug_records", [])
+            has_zero_source = (
+                (q_res.get("include_law") and q_res.get("law_count", 0) == 0)
+                or (q_res.get("include_kosha") and q_res.get("kosha_count", 0) == 0)
+            )
+
+            st.divider()
+            st.markdown(f"#### 📚 조회 결과 — `{q_kw}` ({len(q_items)}건)")
+            st.caption(
+                f"조회 시각: {q_res['searched_at']} · "
+                f"법령 {q_res.get('law_count', 0)}건 / 별표·서식 {q_res.get('byl_count', 0)}건 / KOSHA {q_res.get('kosha_count', 0)}건 · "
+                "AI 토큰 사용량: 0"
+            )
+
+            # 오류 발생 또는 0건 반환 시 디버그 정보(마스킹된 요청 URL·파라미터, HTTP 상태코드, 실제 응답 500자)를 숨기지 않고 출력
+            if q_errors or q_debug:
+                exp_label = f"⚠️ API 호출 참고·오류 및 디버그 내역 (오류 {len(q_errors)}건 / 디버그 {len(q_debug)}건)"
+                with st.expander(exp_label, expanded=bool(q_errors) or has_zero_source):
+                    for err_line in q_errors:
+                        st.warning(err_line)
+                    if q_debug:
+                        st.markdown("**🔍 API 호출 디버그 상세 (serviceKey·OC 마스킹 처리됨)**")
+                        for dbg_idx, dbg in enumerate(q_debug, start=1):
+                            st.markdown(f"**[{dbg_idx}] {dbg.get('api_name', 'API')}**")
+                            st.markdown(
+                                f"- **HTTP 상태 코드:** `{dbg.get('status_code')}`\n"
+                                f"- **실제 요청 URL:** `{dbg.get('url', '-')}`\n"
+                                f"- **참고:** {dbg.get('note', '-')}"
+                            )
+                            st.markdown("- **전송한 파라미터 목록:**")
+                            st.json(dbg.get("params", {}))
+                            st.markdown("- **서버 실제 응답 원문 (앞 500자):**")
+                            st.code(dbg.get("response_preview") or "(응답 본문 없음)", language="text")
+                            if dbg_idx < len(q_debug):
+                                st.divider()
+
+            if not q_items:
+                st.info(
+                    f"'{q_kw}'에 대해 조회된 원문이 없습니다.\n\n"
+                    "- 키워드를 더 짧은 단어(예: '방폭', '배기', '탱크')로 바꿔 보시거나, "
+                    "위 오류 내역에서 공공 API 키(`LAW_API_OC`, `DATA_GO_KR_API_KEY`) 설정 상태를 확인해 주세요."
+                )
+            else:
+                # 1) 한눈에 보는 원문 요약 표
+                table_rows = [
+                    {
+                        "출처": it["source"],
+                        "법령명 / 지침명": it["title"],
+                        "원문 링크": it["link"],
+                        "구분": it["category"],
+                        "시행일 / 제·개정일": it["effective_date"],
+                        "공포·지침번호": it["promulgation_info"],
+                    }
+                    for it in q_items
+                ]
+                st.dataframe(
+                    table_rows,
+                    use_container_width=True,
+                    hide_index=True,
+                    column_order=[
+                        "출처",
+                        "법령명 / 지침명",
+                        "원문 링크",
+                        "구분",
+                        "시행일 / 제·개정일",
+                        "공포·지침번호",
+                    ],
+                    column_config={
+                        "원문 링크": st.column_config.LinkColumn(
+                            "원문 링크",
+                            display_text="원문 보기 🔗",
+                            width="small",
+                        ),
+                    },
+                )
+
+                # 2) 항목별 상세 조항/발췌 원문 접기(Expander) — 별표·서식 바로가기 및 KOSHA GUIDE 본문/복사 박스 포함
+                st.markdown("##### 📑 항목별 발췌 원문 상세")
+                for idx, it in enumerate(q_items, start=1):
+                    matched_annexes: List[Dict[str, str]] = it.get("matched_annexes") or []
+                    all_annexes: List[Dict[str, str]] = it.get("all_annexes") or []
+                    is_kosha_guide = bool(it.get("is_kosha_guide"))
+                    guide_code = str(it.get("guide_code") or "").strip()
+
+                    if is_kosha_guide and guide_code:
+                        extra_badge = f" · 📘 {guide_code}"
+                    elif matched_annexes:
+                        extra_badge = f" · 📎 별표 일치 {len(matched_annexes)}건"
+                    elif all_annexes:
+                        extra_badge = f" · 📂 별표 {len(all_annexes)}건"
+                    else:
+                        extra_badge = ""
+
+                    exp_title = f"[{idx}] {it['title']} ({it['category']} · {it['effective_date']}{extra_badge})"
+
+                    with st.expander(exp_title, expanded=(idx == 1)):
+                        if is_kosha_guide:
+                            pure_title = str(it.get("pure_title") or it["title"]).strip()
+                            body_full = str(it.get("body_full") or "").strip()
+                            rel_kw = str(it.get("related_keywords") or "").strip()
+
+                            # 1) 지침코드 배지 및 지침명
+                            if guide_code:
+                                st.markdown(f"**📘 지침코드:** `{guide_code}`  |  **구분:** `KOSHA GUIDE`")
+                            else:
+                                st.markdown("**📘 구분:** `KOSHA GUIDE` (지침코드 미표기)")
+                            st.markdown(f"**지침명:** {pure_title}")
+                            st.markdown(
+                                f"- **출처:** {it['source']} | **제·개정일:** {it['effective_date']}\n"
+                                f"- **신규 산업안전포털 KOSHA GUIDE 검색:** [바로가기 🔗]({it['link']})"
+                            )
+
+                            # 2) 포털 이동 후 1초 만에 붙여넣기 검색할 수 있는 지침명 복사 코드블록
+                            st.caption("📋 아래 우측 복사 버튼으로 지침명을 복사한 뒤 산업안전포털에서 바로 검색하세요:")
+                            st.code(pure_title, language=None)
+
+                            # 3) 링크 이동 없이 앱 안에서 바로 읽는 핵심 본문 전체 내용 (독립 스크롤 + ASCII 표 정리 + 하이라이트)
+                            st.divider()
+                            st.markdown("**📄 KOSHA GUIDE 본문 내용 (API 원문 전체)**")
+                            if body_full:
+                                kosha_html, _ = _render_formatted_regulation_html(body_full, keyword=q_kw, wrap_scroll_box=True)
+                                st.markdown(kosha_html, unsafe_allow_html=True)
+                            else:
+                                st.info("API에서 내려준 본문 텍스트가 비어 있습니다. 위 포털 링크에서 지침명을 붙여넣어 PDF 원문을 확인하세요.")
+                            if rel_kw:
+                                st.caption(f"🏷️ 연관 키워드: {rel_kw}")
+                        else:
+                            st.markdown(
+                                f"- **출처:** {it['source']} | **제·개정 구분:** {it['rev_type']}\n"
+                                f"- **시행일 / 제·개정일:** {it['effective_date']} | **공포·지침번호:** {it['promulgation_info']}\n"
+                                f"- **공식 원문 링크:** [바로가기 🔗]({it['link']})"
+                            )
+
+                            # [관련 별표·서식 바로가기] 키워드가 별표제목/별표내용에 일치하면 최상단에 우선 표시
+                            if matched_annexes:
+                                st.divider()
+                                st.markdown(f"**📎 [관련 별표·서식 바로가기] ({len(matched_annexes)}건 일치)**")
+                                for ax in matched_annexes:
+                                    link_parts = []
+                                    if ax.get("pdf_link"):
+                                        link_parts.append(f"📄 [PDF 보기]({ax['pdf_link']})")
+                                    if ax.get("hwp_link"):
+                                        link_parts.append(f"📝 [HWP 다운로드]({ax['hwp_link']})")
+                                    links_str = f" — {' | '.join(link_parts)}" if link_parts else ""
+                                    st.markdown(f"- **{ax['label']}**{links_str}")
+                                    if ax.get("snippet"):
+                                        st.caption(ax["snippet"])
+
+                            st.divider()
+                            excerpt_html, _ = _render_formatted_regulation_html(it["excerpt"], keyword=q_kw, wrap_scroll_box=True)
+                            st.markdown(excerpt_html, unsafe_allow_html=True)
+
+                            # 이미지형 별표 등으로 텍스트 매칭이 안 되더라도 직접 찾을 수 있게 전체 별표·서식 목록 토글 제공
+                            if all_annexes:
+                                st.divider()
+                                show_all_annex = st.toggle(
+                                    f"📂 전체 별표·서식 목록 펼치기 ({len(all_annexes)}건 · PDF/HWP 바로가기)",
+                                    value=False,
+                                    key=f"toggle_all_annex_{idx}_{it.get('id', idx)}",
+                                )
+                                if show_all_annex:
+                                    for ax_i, ax in enumerate(all_annexes, start=1):
+                                        link_parts = []
+                                        if ax.get("pdf_link"):
+                                            link_parts.append(f"📄 [PDF 보기]({ax['pdf_link']})")
+                                        if ax.get("hwp_link"):
+                                            link_parts.append(f"📝 [HWP 다운로드]({ax['hwp_link']})")
+                                        links_str = f" — {' | '.join(link_parts)}" if link_parts else " — (파일 링크 미제공)"
+                                        st.markdown(f"{ax_i}. **{ax['label']}**{links_str}")
+
+                        # [공통] 개별 항목 원문 DB 저장 영역 (법령·고시는 lawService.do로 전체 조문+별표 수집 후 저장)
+                        st.divider()
+                        st.markdown("**💾 이 항목 전체 원문을 Neon DB 보관함에 저장**")
+                        col_m, col_sbtn = st.columns([2.2, 1.3])
+                        with col_m:
+                            item_memo = st.text_input(
+                                "현장 메모 / 태그 (선택)",
+                                key=f"reg_memo_{idx}_{it.get('id', idx)}",
+                                placeholder="예: 여수공장 톨루엔 반응기 적용, PSM 필수",
+                                label_visibility="collapsed",
+                            )
+                        with col_sbtn:
+                            if st.button(
+                                "💾 원문 DB에 저장",
+                                key=f"reg_save_btn_{idx}_{it.get('id', idx)}",
+                                use_container_width=True,
+                            ):
+                                try:
+                                    with st.spinner("실제 전체 원문(조문·별표·지침)을 수집해 Neon DB에 저장 중..."):
+                                        full_doc_text = collect_full_regulation_text_for_save(it)
+                                        doc_key = build_regulation_doc_key(it)
+                                        prom_combined = (
+                                            f"시행/일자: {it.get('effective_date', '-')} | "
+                                            f"번호: {it.get('promulgation_info', '-')}"
+                                        )
+                                        saved_id, char_len = upsert_saved_regulation(
+                                            source=str(it.get("source") or ""),
+                                            category=str(it.get("category") or ""),
+                                            doc_key=doc_key,
+                                            title=str(it.get("title") or ""),
+                                            promulgation_info=prom_combined,
+                                            source_url=str(it.get("link") or ""),
+                                            full_text=full_doc_text,
+                                            user_memo=item_memo,
+                                        )
+                                    st.success(
+                                        f"✅ Neon DB에 원문 저장 완료! (저장된 글자 수: {char_len:,}자 · 보관함 #{saved_id})"
+                                    )
+                                except Exception as save_err:
+                                    st.error(f"❌ 원문 DB 저장 실패: {mask_sensitive_text(save_err)}")
+
+            # 3) 선택적 후속 액션: [선택 항목 원문 DB 일괄 저장] & [AI 핵심 요약] & [현장 법규 검토 이어가기]
+            st.divider()
+            st.markdown("##### ⚡ 다음 작업 선택 (원할 때만 실행)")
+
+            selected_items: List[Dict[str, Any]] = []
+            if q_items:
+                item_label_map = {
+                    f"[{i}] {it['title']} ({it['category']})": it
+                    for i, it in enumerate(q_items, start=1)
+                }
+                all_labels = list(item_label_map.keys())
+                chosen_labels = st.multiselect(
+                    "일괄 저장 / AI 핵심 요약에 포함할 원문 항목 선택",
+                    options=all_labels,
+                    default=all_labels[:5],
+                    help="선택한 항목만 원문 DB에 일괄 저장하거나 Gemini로 요약합니다.",
+                )
+                selected_items = [item_label_map[lbl] for lbl in chosen_labels]
+
+                batch_memo = st.text_input(
+                    "📝 일괄 저장 공통 메모 / 태그 (선택)",
+                    key="quick_batch_save_memo",
+                    placeholder="예: 국소배기장치 현장점검 참고자료",
+                )
+                if st.button(
+                    f"💾 선택 항목 원문 DB 일괄 저장 ({len(selected_items)}건)",
+                    disabled=(len(selected_items) == 0),
+                    use_container_width=True,
+                ):
+                    batch_progress = st.empty()
+                    saved_ok = 0
+                    total_chars = 0
+                    failed_msgs: List[str] = []
+                    for b_idx, b_item in enumerate(selected_items, start=1):
+                        batch_progress.info(
+                            f"💾 전체 원문 수집 및 Neon DB 저장 중 ({b_idx}/{len(selected_items)}): {b_item['title']}"
+                        )
+                        try:
+                            full_doc_text = collect_full_regulation_text_for_save(b_item)
+                            doc_key = build_regulation_doc_key(b_item)
+                            prom_combined = (
+                                f"시행/일자: {b_item.get('effective_date', '-')} | "
+                                f"번호: {b_item.get('promulgation_info', '-')}"
+                            )
+                            _, char_len = upsert_saved_regulation(
+                                source=str(b_item.get("source") or ""),
+                                category=str(b_item.get("category") or ""),
+                                doc_key=doc_key,
+                                title=str(b_item.get("title") or ""),
+                                promulgation_info=prom_combined,
+                                source_url=str(b_item.get("link") or ""),
+                                full_text=full_doc_text,
+                                user_memo=batch_memo,
+                            )
+                            saved_ok += 1
+                            total_chars += char_len
+                        except Exception as b_err:
+                            failed_msgs.append(f"- {b_item['title']}: {mask_sensitive_text(b_err)}")
+                    batch_progress.empty()
+                    if saved_ok > 0:
+                        st.success(
+                            f"✅ Neon DB에 원문 저장 완료! 총 {saved_ok}건 저장 (합계 {total_chars:,}자) — "
+                            "[📚 저장된 원문 보관함] 탭에서 바로 열람할 수 있습니다."
+                        )
+                    if failed_msgs:
+                        st.warning("일부 항목 저장 실패:\n" + "\n".join(failed_msgs))
+
+            col_ai, col_next = st.columns(2)
+            with col_ai:
+                ai_btn_disabled = len(selected_items) == 0
+                if st.button(
+                    "🤖 선택 항목 AI 핵심 요약 (Gemini)",
+                    type="primary",
+                    disabled=ai_btn_disabled,
+                    use_container_width=True,
+                ):
+                    try:
+                        ai_summary = summarize_quick_search_with_gemini(
+                            keyword=q_kw,
+                            selected_items=selected_items,
+                            model_name=selected_model,
+                        )
+                        st.session_state["quick_search_ai_summary"] = ai_summary
+                        st.success("✅ 선택한 원문 기반 AI 핵심 요약이 완료되었습니다!")
+                    except Exception as ai_err:
+                        st.error(f"❌ AI 핵심 요약 실패: {ai_err}")
+
+            with col_next:
+                if st.button(
+                    "➡️ 이 키워드로 현장 법규 검토 이어가기",
+                    use_container_width=True,
+                ):
+                    st.session_state["pending_review_keyword"] = q_kw
+                    st.session_state["switch_to_review_tab"] = True
+                    st.rerun()
+
+            # AI 요약 결과가 생성되어 있으면 아래에 표시
+            q_ai_summary = st.session_state.get("quick_search_ai_summary")
+            if q_ai_summary:
+                st.markdown("#### ✨ 선택 항목 AI 핵심 요약 (원문 근거)")
+                with st.container(border=True):
+                    st.markdown(q_ai_summary)
+
+            with st.expander("🧾 공공 API 호출 상세 로그 보기", expanded=False):
+                for log_line in q_logs:
+                    st.text(log_line)
+
+    # ==========================================================================
+    # [탭 2] 신규 법규 검토 (필수 조건 완화: 화학물질명/키워드 1개만 입력해도 실행 가능)
+    # ==========================================================================
+    with tab_review:
+        today_kst: date = datetime.now(KST).date()
+
+        prefill_notice = st.session_state.pop("review_prefill_notice", None)
+        if prefill_notice:
+            st.success(
+                f"✅ 빠른 검색 키워드 **'{prefill_notice}'**이(가) 아래 입력란에 자동 반영되었습니다. "
+                "고객사명·취급량·공정 개요는 비워 두셔도 바로 실행할 수 있습니다."
+            )
+
+        with st.form("review_input_form"):
+            st.markdown("#### 📋 현장 검토 조건 입력")
+            st.caption("필수 입력은 **화학물질명(CAS No) 또는 검토 키워드** 1개뿐입니다. 나머지 항목은 비워도 실행·저장됩니다.")
+
+            col_c, col_d = st.columns([2, 1.2])
+            with col_c:
+                client_name = st.text_input(
+                    "고객사명 (선택)",
+                    placeholder="비워도 실행 가능 (DB 저장 시 '미지정(단독 검색)' 처리)",
+                )
+            with col_d:
+                review_date = st.date_input("검토 일자", value=today_kst)
+
+            chemical_name = st.text_input(
+                "화학물질명 (CAS No) 또는 검토 키워드 *",
+                key="review_chemical_input",
+                placeholder="예: 톨루엔 (CAS No. 108-88-3), 방폭, 국소배기장치",
+            )
+            handling_volume = st.text_input(
+                "일일 / 보유 취급량 (선택)",
+                placeholder="선택 입력 · 예: 일일 취급량 1,200kg / 최대 보유량 20톤",
+            )
+            process_overview = st.text_area(
+                "공정 개요 (선택)",
+                height=115,
+                placeholder=(
+                    "선택 입력 · 예: 옥외저장탱크에서 펌프 이송 후 실내 혼합조(3,000L) 투입, 65℃ 가열 교반.\n"
+                    "비워 두어도 입력한 물질명/키워드 기준으로 3대 법령·KOSHA Guide를 검토합니다."
+                ),
+            )
+
+            submitted = st.form_submit_button(
+                "🚀 법규 검토 실행 (3단계 파이프라인)",
+                type="primary",
+                use_container_width=True,
+            )
+
+        if submitted:
+            if not chemical_name.strip():
+                st.warning("필수 항목인 **화학물질명(CAS No) 또는 검토 키워드**를 입력해 주세요.")
+            else:
+                review_date_str = review_date.isoformat()
+                safe_client_name = client_name.strip() or "미지정(단독 검색)"
+                safe_handling_volume = handling_volume.strip() or "미입력"
+                safe_process_overview = process_overview.strip() or "미입력"
+                raw_process_for_search = process_overview.strip()
+
+                progress_area = st.empty()
+
+                try:
+                    # [1단계] 국가법령정보센터 Open API 법령 검색
+                    law_raw_text, law_logs = module1_search_public_laws(
+                        chemical_name=chemical_name.strip(),
+                        process_overview=raw_process_for_search,
+                        progress_callback=lambda msg: progress_area.info(msg),
+                    )
+
+                    # [2단계] KOSHA Guide 검색
+                    kosha_raw_text, kosha_logs = module2_search_kosha_guides(
+                        chemical_name=chemical_name.strip(),
+                        process_overview=raw_process_for_search,
+                        progress_callback=lambda msg: progress_area.info(msg),
+                    )
+
+                    combined_raw_data = f"{law_raw_text}\n\n{kosha_raw_text}"
+                    progress_area.empty()
+
+                    # [3단계] Gemini API를 통한 원문 기반 보고서 및 대비표 생성
+                    report_md = module3_generate_grounded_report(
+                        client_name=safe_client_name,
+                        review_date=review_date_str,
+                        chemical_name=chemical_name.strip(),
+                        handling_volume=safe_handling_volume,
+                        process_overview=safe_process_overview,
+                        raw_public_data=combined_raw_data,
+                        model_name=selected_model,
+                    )
+
+                    # 결과를 session_state에 보관 (DB 저장 버튼을 눌러도 화면이 초기화되지 않도록)
+                    st.session_state["latest_review"] = {
+                        "client_name": safe_client_name,
+                        "review_date": review_date_str,
+                        "chemical_name": chemical_name.strip(),
+                        "handling_volume": safe_handling_volume,
+                        "process_overview": safe_process_overview,
+                        "raw_public_data": combined_raw_data,
+                        "collection_logs": law_logs + kosha_logs,
+                        "report_markdown": report_md,
+                        "model_name": selected_model,
+                        "saved_id": None,
+                    }
+                    st.success("✅ 3단계 공공데이터 교차 검토가 완료되었습니다!")
+
+                except Exception as run_err:
+                    progress_area.empty()
+                    st.error(f"❌ 검토 실행 중 오류가 발생했습니다:\n\n{run_err}")
+
+        # 생성된 결과 출력 및 Neon DB 저장 UI
+        latest = st.session_state.get("latest_review")
+        if latest:
+            st.divider()
+            st.markdown(f"#### 📄 교차 검토 보고서 — `{latest['client_name']}`")
+            st.caption(
+                f"검토 일자: {latest['review_date']} | 물질/키워드: {latest['chemical_name']} | "
+                f"정리 엔진: {latest['model_name']}"
+            )
+
+            col_save, col_dl = st.columns(2)
+            with col_save:
+                is_saved = latest.get("saved_id") is not None
+                btn_label = f"✅ Neon 저장 완료 (#{latest['saved_id']})" if is_saved else "💾 Neon DB에 저장"
+                if st.button(btn_label, type="primary", disabled=is_saved, use_container_width=True):
+                    try:
+                        with st.spinner("Neon PostgreSQL DB에 저장하는 중..."):
+                            new_id = insert_compliance_log(
+                                client_name=latest["client_name"],
+                                review_date=latest["review_date"],
+                                chemical_name=latest["chemical_name"],
+                                handling_volume=latest["handling_volume"],
+                                process_overview=latest["process_overview"],
+                                raw_public_data=latest["raw_public_data"],
+                                report_markdown=latest["report_markdown"],
+                            )
+                        st.session_state["latest_review"]["saved_id"] = new_id
+                        st.success(f"🗂️ [{latest['client_name']} / {latest['review_date']}] 저장 완료 (ID: #{new_id})")
+                        st.rerun()
+                    except Exception as db_err:
+                        st.error(
+                            f"❌ Neon DB 저장 실패: {db_err}\n\n"
+                            "👉 `.streamlit/secrets.toml`의 `NEON_DATABASE_URL` 접속 문자열과 인터넷 연결을 확인해 주세요."
+                        )
+
+            with col_dl:
+                safe_name = re.sub(r"[^\w가-힣-]", "_", latest["client_name"])
+                st.download_button(
+                    label="📥 마크다운(.md) 저장",
+                    data=latest["report_markdown"].encode("utf-8"),
+                    file_name=f"공공데이터법규검토_{safe_name}_{latest['review_date']}.md",
+                    mime="text/markdown",
+                    use_container_width=True,
+                )
+
+            with st.container(border=True):
+                st.markdown(latest["report_markdown"])
+
+            with st.expander("📦 1·2단계 공공 API 수집 로그 및 원문 데이터 확인하기 (근거 대조용)", expanded=False):
+                st.markdown("**수집 처리 로그**")
+                for line in latest.get("collection_logs", []):
+                    st.text(line)
+                st.divider()
+                st.markdown("**Gemini에 주입된 공공데이터 원문**")
+                st.code(latest.get("raw_public_data", ""), language="text")
+
+    # ==========================================================================
+    # [탭 3] 저장된 원문 보관함 (Neon DB saved_regulations — API 호출 없이 즉시 원문 열람)
+    # ==========================================================================
+    with tab_vault:
+        st.markdown("#### 📚 저장된 원문 보관함 (Neon PostgreSQL)")
+        st.caption("외부 API 호출 없이 Neon DB에 보관된 법령·고시·KOSHA GUIDE 전체 원문을 현장에서 즉시 열람·검색합니다.")
+
+        col_vf, col_vk, col_vr = st.columns([1.4, 2.2, 0.9])
+        with col_vf:
+            vault_cat = st.selectbox(
+                "구분 필터",
+                options=["전체", "법령", "고시·행정규칙", "KOSHA GUIDE"],
+                index=0,
+                label_visibility="collapsed",
+            )
+        with col_vk:
+            vault_search = st.text_input(
+                "보관함 검색",
+                placeholder="법령·지침명, 내 메모, 본문 키워드 검색",
+                label_visibility="collapsed",
+            )
+        with col_vr:
+            st.button("🔄 새로고침", key="vault_refresh_btn", use_container_width=True)
+
+        try:
+            saved_rows = fetch_saved_regulations(
+                category_filter=vault_cat,
+                search_keyword=vault_search,
+                limit=50,
+            )
+            if not saved_rows:
+                st.info(
+                    "조건에 맞는 저장된 원문이 없습니다.\n\n"
+                    "👉 [🔎 빠른 법령·지침 검색] 탭에서 원하는 법령·고시·KOSHA GUIDE의 **[💾 원문 DB에 저장]** 버튼을 눌러 보관함을 채워 보세요."
+                )
+            else:
+                st.caption(f"총 {len(saved_rows)}건의 원문이 보관되어 있습니다.")
+                for reg in saved_rows:
+                    reg_id = int(reg["id"])
+                    reg_title = str(reg.get("title") or "제목 없음")
+                    reg_cat = str(reg.get("category") or "-")
+                    reg_full = str(reg.get("full_text") or "")
+                    reg_memo = str(reg.get("user_memo") or "")
+                    reg_url = str(reg.get("source_url") or "")
+                    saved_at_str = str(reg.get("saved_at") or "")[:16]
+
+                    icon = "📘" if "KOSHA" in reg_cat.upper() or "KOSHA" in str(reg.get("source") or "").upper() else "📜"
+                    memo_tag = f" · 🏷️ {reg_memo[:18]}" if reg_memo else ""
+                    header_text = f"{icon} {reg_title} ({reg_cat} · {len(reg_full):,}자{memo_tag})"
+
+                    with st.expander(header_text, expanded=False):
+                        # 과거 저장본에 구형 KOSHA URL이나 쿼리 파라미터가 섞여 있어도 신규 포털 고정 URL로 정리
+                        if "kosha" in reg_url.lower() and ("guidanceSearch.do" in reg_url or "tech-support/search?" in reg_url):
+                            reg_url = KOSHA_PORTAL_GUIDE_URL
+                        link_md = f"[공식 원문 바로가기 🔗]({reg_url})" if reg_url else "링크 없음"
+                        st.markdown(f'<div class="reg-h2">{html.escape(reg_title)}</div>', unsafe_allow_html=True)
+                        st.markdown(
+                            f"- **출처:** {reg.get('source', '-')} | **구분:** `{reg_cat}` | **저장 시각:** {saved_at_str}\n"
+                            f"- **시행·공포/지침번호:** {reg.get('promulgation_info', '-')}\n"
+                            f"- **공식 원문 링크:** {link_md} | **저장 글자 수:** `{len(reg_full):,}자`"
+                        )
+
+                        # 1) 개인 메모 수정 및 저장
+                        st.divider()
+                        col_em, col_eb = st.columns([3, 1.1])
+                        with col_em:
+                            edited_memo = st.text_input(
+                                "📝 내 현장 메모 / 태그",
+                                value=reg_memo,
+                                key=f"vault_memo_input_{reg_id}",
+                                placeholder="현장 참고 메모 또는 태그 입력",
+                            )
+                        with col_eb:
+                            st.markdown("<div style='height: 1.75rem;'></div>", unsafe_allow_html=True)
+                            if st.button("💾 메모 저장", key=f"vault_memo_save_{reg_id}", use_container_width=True):
+                                try:
+                                    update_saved_regulation_memo(reg_id, edited_memo)
+                                    st.success("메모가 저장되었습니다.")
+                                    st.rerun()
+                                except Exception as m_err:
+                                    st.error(f"메모 저장 실패: {m_err}")
+
+                        # 2) 원문 내 키워드 찾기(하이라이트) + 조항·별표 목차 바로가기 + 독립 스크롤 뷰어
+                        st.divider()
+                        col_find, col_mode = st.columns([2, 1.7])
+                        with col_find:
+                            in_doc_kw = st.text_input(
+                                "🔍 이 원문 안에서 키워드 찾기 (하이라이트)",
+                                value=vault_search.strip(),
+                                key=f"vault_indoc_kw_{reg_id}",
+                                placeholder="예: 규정량, 국소배기장치, 제36조, 별표 24",
+                            )
+                        with col_mode:
+                            view_mode = st.radio(
+                                "원문 보기 방식",
+                                options=["📑 조항·별표별 보기", "📄 전체 원문 스크롤"],
+                                horizontal=True,
+                                key=f"vault_view_mode_{reg_id}",
+                            )
+
+                        sections = _split_regulation_sections(reg_full)
+
+                        if view_mode == "📑 조항·별표별 보기" and len(sections) > 1:
+                            if in_doc_kw.strip():
+                                matched_sections = [
+                                    (lbl, body) for lbl, body in sections
+                                    if in_doc_kw.strip().lower() in body.lower()
+                                ]
+                                if matched_sections:
+                                    st.caption(
+                                        f"🎯 '{in_doc_kw.strip()}' 일치 조항·별표: {len(matched_sections)}개 "
+                                        f"(전체 목차 {len(sections)}개 중)"
+                                    )
+                                    display_sections = matched_sections
+                                else:
+                                    st.warning(f"'{in_doc_kw.strip()}'와 일치하는 구간이 없어 전체 목차({len(sections)}개)를 표시합니다.")
+                                    display_sections = sections
+                            else:
+                                display_sections = sections
+
+                            sec_labels = [f"[{i}] {lbl}" for i, (lbl, _) in enumerate(display_sections, start=1)]
+                            chosen_sec_label = st.selectbox(
+                                "🧭 목차 바로가기 (원하는 제N조 · 별표 · 서식 선택)",
+                                options=sec_labels,
+                                key=f"vault_sec_sel_{reg_id}",
+                            )
+                            chosen_idx = sec_labels.index(chosen_sec_label)
+                            sec_body = display_sections[chosen_idx][1]
+                            rendered_sec_html, sec_hits = _render_formatted_regulation_html(
+                                sec_body,
+                                keyword=in_doc_kw,
+                                wrap_scroll_box=True,
+                            )
+                            if in_doc_kw.strip():
+                                st.caption(f"✨ 현재 선택한 조항·별표 내 하이라이트 일치: {sec_hits}곳")
+                            st.markdown(rendered_sec_html, unsafe_allow_html=True)
+                        else:
+                            rendered_full_html, full_hits = _render_formatted_regulation_html(
+                                reg_full,
+                                keyword=in_doc_kw,
+                                wrap_scroll_box=True,
+                            )
+                            if in_doc_kw.strip():
+                                st.caption(f"✨ 전체 원문 내 '{in_doc_kw.strip()}' 하이라이트 일치: {full_hits}곳")
+                            st.markdown(rendered_full_html, unsafe_allow_html=True)
+
+                        # 3) 다운로드(.md / .txt) 및 삭제 버튼
+                        st.divider()
+                        safe_doc_fn = re.sub(r"[^\w가-힣-]", "_", reg_title)[:50]
+                        col_d1, col_d2, col_d3 = st.columns(3)
+                        with col_d1:
+                            st.download_button(
+                                label="📥 원문(.md)",
+                                data=reg_full.encode("utf-8"),
+                                file_name=f"{safe_doc_fn}.md",
+                                mime="text/markdown",
+                                key=f"vault_dl_md_{reg_id}",
+                                use_container_width=True,
+                            )
+                        with col_d2:
+                            st.download_button(
+                                label="📥 원문(.txt)",
+                                data=reg_full.encode("utf-8"),
+                                file_name=f"{safe_doc_fn}.txt",
+                                mime="text/plain",
+                                key=f"vault_dl_txt_{reg_id}",
+                                use_container_width=True,
+                            )
+                        with col_d3:
+                            if st.button("🗑️ 삭제", key=f"vault_del_{reg_id}", use_container_width=True):
+                                try:
+                                    delete_saved_regulation(reg_id)
+                                    st.success("보관함에서 삭제되었습니다.")
+                                    st.rerun()
+                                except Exception as del_err:
+                                    st.error(f"삭제 실패: {del_err}")
+        except Exception as vault_err:
+            st.error(
+                f"❌ 원문 보관함 조회 실패: {mask_sensitive_text(vault_err)}\n\n"
+                "👉 `NEON_DATABASE_URL` 설정과 DB 연결 상태를 확인해 주세요."
+            )
+
+    # ==========================================================================
+    # [탭 4] Neon DB 저장 이력 조회 (고객사별 과거 보고서 스마트폰 열람)
+    # ==========================================================================
+    with tab_history:
+        st.markdown("#### 🗂️ 고객사별 저장 이력 (Neon PostgreSQL)")
+        col_s, col_r = st.columns([3, 1.2])
+        with col_s:
+            search_kw = st.text_input(
+                "고객사명 검색",
+                placeholder="고객사 이름 일부 입력 (비우면 최근 30건 조회)",
+                label_visibility="collapsed",
+            )
+        with col_r:
+            st.button("🔄 새로고침", use_container_width=True)
+
+        try:
+            records = fetch_compliance_logs(search_client=search_kw, limit=30)
+            if not records:
+                st.info("저장된 검토 이력이 없습니다. [신규 법규 검토] 탭에서 보고서를 생성하고 저장해 보세요.")
+            else:
+                st.caption(f"총 {len(records)}건이 조회되었습니다.")
+                for rec in records:
+                    title = f"📅 {rec['review_date']} | 🏢 {rec['client_name']} — {rec['chemical_name']}"
+                    with st.expander(title, expanded=False):
+                        st.markdown(f"- **일일/보유 취급량:** {rec.get('handling_volume', '-')}")
+                        st.markdown(f"- **공정 개요:** {rec.get('process_overview', '-')}")
+                        st.divider()
+                        st.markdown(rec.get("report_markdown", ""))
+                        st.divider()
+                        if st.button("🗑️ 이 이력 삭제", key=f"del_neon_{rec['id']}", use_container_width=True):
+                            try:
+                                delete_compliance_log(int(rec["id"]))
+                                st.success("삭제되었습니다.")
+                                st.rerun()
+                            except Exception as del_err:
+                                st.error(f"삭제 실패: {del_err}")
+        except Exception as fetch_err:
+            st.error(
+                f"❌ Neon DB 이력 조회 실패: {fetch_err}\n\n"
+                "👉 `NEON_DATABASE_URL` 설정값이 올바른지 확인해 주세요."
+            )
+
+    # 1번 탭에서 [이 키워드로 현장 법규 검토 이어가기] 클릭 시 2번 탭으로 자동 전환
+    if st.session_state.pop("switch_to_review_tab", False):
+        components.html(
+            """
+            <script>
+                try {
+                    const tabs = window.parent.document.querySelectorAll('button[data-baseweb="tab"]');
+                    if (tabs && tabs.length >= 2) {
+                        tabs[1].click();
+                    }
+                } catch (e) {}
+            </script>
+            """,
+            height=0,
+        )
+
+
+# ------------------------------------------------------------------------------
+# [블록 11] 앱 진입점 (출근 체크리스트)
+# ------------------------------------------------------------------------------
+def main() -> None:
+    missing = validate_core_secrets()
+    if missing:
+        st.title("⚙️ 초기 설정이 필요합니다")
+        st.error(
+            "`.streamlit/secrets.toml` 파일에 아래 필수 항목이 비어 있거나 예시 문구 그대로입니다:\n\n"
+            + "\n".join([f"- `{m}`" for m in missing])
+        )
+        st.info("`.streamlit/secrets.toml` 파일에 실제 값을 입력한 뒤 새로고침(F5)하세요.")
+        st.stop()
+
+    if render_login_gate():
+        render_main_app()
+
+
+if __name__ == "__main__":
+    main()
