@@ -3591,10 +3591,10 @@ def _is_annex13_section(raw_text: str) -> bool:
 
 def _split_annex13_parts(raw_text: str) -> Tuple[List[str], str, str]:
     """
-    [별표 13] 원문을 (상단 제목/링크 줄 목록, 1~51번 물질 표 영역, 비고 1~8번 영역)으로 깔끔히 분리합니다.
+    [별표 13] 원문을 (상단 제목/링크 줄 목록, 1~51번 물질 본문 영역, 비고 1~8번 영역)으로 정확히 분리합니다.
+    - 줄바꿈이 없거나 파이프(|)가 섞여 한 줄로 이어져 들어오는 API 원문도 헤더/본문/비고를 정확히 나눕니다.
     """
-    text_norm = _restore_smashed_ascii_newlines(raw_text)
-    lines = text_norm.splitlines()
+    lines = (raw_text or "").splitlines()
 
     header_lines: List[str] = []
     body_start = 0
@@ -3609,234 +3609,240 @@ def _split_annex13_parts(raw_text: str) -> Tuple[List[str], str, str]:
             continue
         break
 
-    rest_lines = lines[body_start:]
-    rest_text = "\n".join(rest_lines)
+    rest_text = "\n".join(lines[body_start:]).strip()
 
-    # '비고' 시작 위치 찾기 (표 아래에 등장하는 비고 1~8번 영역 분리)
-    note_split_idx: Optional[int] = None
-    for idx, ln in enumerate(rest_lines):
-        cleaned_ln = _clean_cell_box_artifacts(ln).strip()
-        if re.match(r"^(?:\[?\s*비\s*고\s*\]?)\s*[:.]?(?:\s+1\.\s*.*)?$", cleaned_ln):
-            note_split_idx = idx
+    # 1) 맨 끝 '비고' 이후 영역 분리 (줄바꿈 유무 무관, '비고 1.' / '비 고 1.' / 독립 줄 '비고' 모두 감지)
+    notes_text = ""
+    table_text = rest_text
+
+    # 표 뒤쪽에서 '비고'가 나오는 지점을 탐색 (헤더나 물질명과 혼동되지 않도록 뒤쪽 패턴 우선)
+    note_patterns = [
+        r"(?:^|\n|\s|[|│])\[?\s*비\s*고\s*\]?\s*[:.]?\s*(?:\n\s*|\s+)1\.\s*",
+        r"(?m)^[\s┌┐└┘├┤┬┴┼─│|]*\[?\s*비\s*고\s*\]?[\s│|:.]*$",
+    ]
+    split_pos: Optional[int] = None
+    for pat in note_patterns:
+        matches = list(re.finditer(pat, rest_text))
+        if matches:
+            split_pos = matches[-1].start()
             break
 
-    if note_split_idx is not None:
-        table_text = "\n".join(rest_lines[:note_split_idx]).strip()
-        notes_text = "\n".join(rest_lines[note_split_idx:]).strip()
-    else:
-        # 줄바꿈 없이 본문 끝에 '비고 1. "인화성 가스"' 형태로 붙어 있는 경우도 분리
-        inline_m = re.search(r"(?:^|\s)(비\s*고\s*[:.]?\s*(?:\n\s*)?1\.\s*)", rest_text)
-        if inline_m:
-            table_text = rest_text[: inline_m.start()].strip()
-            notes_text = rest_text[inline_m.start() :].strip()
-        else:
-            table_text = rest_text.strip()
-            notes_text = ""
+    if split_pos is not None:
+        table_text = rest_text[:split_pos].strip()
+        notes_text = rest_text[split_pos:].strip()
+
+    # 2) 본문 앞부분의 표 헤더('번호 ... 유해·위험물질 ... CAS번호 ... 규정량(kg)') 제거
+    header_strip_re = re.compile(
+        r"^.*?(?:규정\s*수?량\s*\(\s*kg\s*\)|규정량\s*\(\s*킬로그램\s*\))[\s|│─┌┐└┘├┤┬┴┼]*",
+        re.DOTALL | re.IGNORECASE,
+    )
+    m_hdr = header_strip_re.match(table_text)
+    if m_hdr and m_hdr.end() < len(table_text):
+        table_text = table_text[m_hdr.end() :].strip()
 
     return header_lines, table_text, notes_text
 
 
-def _merge_annex13_cas(existing: str, addition: str) -> str:
-    """여러 줄에 나뉜 CAS번호(쉼표 구분 포함)를 원본 숫자 훼손 없이 자연스럽게 이어 붙입니다."""
-    add = addition.strip()
-    if not add or add == "-":
-        return existing
-    if not existing or existing == "-":
-        return add
-    if existing.endswith(",") or add.startswith(","):
-        return f"{existing.rstrip(', ')}, {add.lstrip(', ')}"
-    if CAS_NUMBER_RE.search(existing) and CAS_NUMBER_RE.search(add):
-        return f"{existing}, {add}"
-    return f"{existing} {add}"
+ANNEX13_QTY_STD_RE = re.compile(
+    r"제조\s*[·ㆍ]?\s*취급(?:\s*[·ㆍ]?\s*저장)?\s*[:：]\s*[\d,]+(?:\s*\(\s*저장\s*[:：]\s*[\d,]+\s*\))?"
+)
+ANNEX13_QTY_REV_RE = re.compile(
+    r"[\d,]+(?:\s*\(\s*저장\s*[:：]\s*[\d,]+\s*\))?\s*제조\s*[·ㆍ]?\s*취급(?:\s*[·ㆍ]?\s*저장)?\s*[:：]?"
+)
+ANNEX13_CAS_GROUP_RE = re.compile(r"\b\d{2,7}-\d{2}-\d(?:\s*,\s*\d{2,7}-\d{2}-\d)*\b")
+ANNEX13_UNIT_FOLLOW_RE = re.compile(
+    r"^(?:%|퍼센트|이상|이하|미만|초과|kg|g|mg|ml|L|℃|도|기압|mmHg|kPa|MPa|bar|개월|년|일|시간|분|초|배|종|개|호|항|조)\b",
+    re.IGNORECASE,
+)
 
 
-def _merge_annex13_qty(existing: str, addition: str) -> str:
-    """1·2번 취급·저장 규정량(예: 제조·취급: 5,000 + (저장: 200,000))을 원본 수치 그대로 이어 붙입니다."""
-    add = addition.strip()
-    if not add:
-        return existing
-    if not existing:
-        return add
-    if add.startswith("("):
-        return f"{existing}\n{add}"
-    return f"{existing} {add}"
+def _is_valid_annex13_row_start(body_norm: str, num_start: int, num_end: int) -> bool:
+    """
+    정규화 문자열에서 잡힌 1~51 숫자가 농도(94.5%, 65%, 12.6%)·규정량(1,000)·화합물 치환기(1,3-부타디엔)가 아닌
+    실제 별표 행 번호 시작인지 판별합니다.
+    """
+    # 앞 문자가 소수점/쉼표/하이픈/콜론이면 행 번호가 아님 (예: 94.5, 5,000, 75-21-8, 저장: 200)
+    if num_start > 0:
+        prev_ch = body_norm[num_start - 1]
+        if prev_ch in ".,-:/(":
+            return False
+        prev_ctx = body_norm[max(0, num_start - 12) : num_start].strip()
+        if re.search(r"(?:농도|함량|중량|비중|인화점|끓는점|온도|압력|제|별표)$", prev_ctx):
+            return False
+
+    # 뒤쪽 공백 다음 토큰 검사
+    after = body_norm[num_end:]
+    if not after.startswith(" "):
+        return False
+    after_stripped = after.lstrip()
+    if not after_stripped:
+        return False
+    # 숫자 바로 뒤가 %, 퍼센트, 이상/이하, ℃, kg 등 단위면 행 번호가 아님
+    if ANNEX13_UNIT_FOLLOW_RE.match(after_stripped):
+        return False
+    # 행 번호 뒤에는 한글/영문/괄호/화학명 숫자접두(예: 1,3-부타디엔, 2-니트로프로판, n-부틸...)가 와야 함
+    first_ch = after_stripped[0]
+    if not (
+        ("가" <= first_ch <= "힣")
+        or ("A" <= first_ch <= "Z")
+        or ("a" <= first_ch <= "z")
+        or first_ch in "(["
+        or bool(re.match(r"^\d(?:,\d)*-[가-힣A-Za-z]", after_stripped))
+    ):
+        return False
+    return True
 
 
 def _parse_annex13_substance_rows(table_text: str) -> List[Dict[str, str]]:
     """
-    [별표 13] 유해·위험물질 표(1~51번)를 파싱해
-    [{'num': 번호, 'name': 유해·위험물질, 'cas': CAS번호, 'qty': 규정량(kg)}, ...] 리스트로 반환합니다.
-    - 1·2번 취급·저장 규정량, 다중 CAS번호 줄바꿈, 8열 좌우 병렬 표, 일부 누락·순서 어긋남 모두 안전 처리
-    - 원본 번호, 물질명, CAS번호, 규정량(kg) 수치는 절대 임의로 수정하지 않습니다.
+    [별표 13] 유해·위험물질 규정량(1~51번) 정규식 토큰 매칭 파서.
+    - 줄바꿈이나 파이프(|) 구조에 의존하지 않고, 박스선·파이프·연속 공백을 단일 공백으로 정규화한 뒤
+      순차 번호(1→2→...→51) 경계로 각 항목을 정확히 분리합니다.
+    - 각 항목에서 규정량(제조·취급·저장 패턴 및 역순 패턴), CAS번호(다중 쉼표 포함), 유해·위험물질명을 추출합니다.
+    - 원본 번호, 물질명, CAS번호, 규정량(kg) 수치는 단 하나도 임의로 수정하지 않습니다.
     """
     if not table_text:
         return []
 
-    rows: List[Dict[str, str]] = []
-    raw_lines = table_text.splitlines()
+    # 1) 박스 기호, 파이프(|), 줄바꿈, 연속 공백을 단일 공백으로 정규화
+    norm = re.sub(r"[┌┐└┘├┤┬┴┼─│┏┓┗┛┣┫┳┻╋━┃═║╔╗╚╝╠╣╦╩╬|]+", " ", table_text)
+    # 본문 중간에 반복 삽입된 페이지 헤더 제거
+    norm = re.sub(
+        r"번호\s+유해\s*[·ㆍ]?\s*위험물질\s+(?:화학물질등록번호\s*\(?\s*)?CAS\s*번호\)?\s+규정\s*수?량\s*\(\s*kg\s*\)",
+        " ",
+        norm,
+        flags=re.IGNORECASE,
+    )
+    body_norm = re.sub(r"\s+", " ", norm).strip()
+    if not body_norm:
+        return []
 
-    def _is_header_cells(cells: List[str]) -> bool:
-        joined = "".join(cells)
-        return ("번호" in joined and ("물질" in joined or "규정량" in joined or "규정수량" in joined)) or (
-            "유해" in joined and "규정량" in joined
-        )
-
-    def _process_4col_chunk(chunk: List[str]) -> None:
-        """정규화된 3~4열 셀 묶음을 rows에 추가하거나 직전 행의 연속 줄로 병합합니다."""
-        nonlocal rows
-        cleaned = [c.strip() for c in chunk]
-        if not any(cleaned) or _is_header_cells(cleaned):
-            return
-
-        # 3열로 내려온 경우 (예: 1·2번에서 CAS열이 생략/병합되어 [번호, 물질명, 규정량]으로 온 경우)
-        if len(cleaned) == 3:
-            c0, c1, c2 = cleaned
-            if re.fullmatch(r"\d{1,2}\.?", c0):
-                if CAS_NUMBER_RE.search(c2) and not ANNEX13_QTY_HINT_RE.search(c2):
-                    num, name, cas, qty = c0.rstrip("."), c1, c2, ""
-                else:
-                    num, name, cas, qty = c0.rstrip("."), c1, "", c2
-                rows.append({"num": num, "name": name, "cas": cas, "qty": qty})
-                return
-            # 번호 없는 3열 연속 줄 → 직전 행에 스마트 병합
-            if rows:
-                prev = rows[-1]
-                for seg in cleaned:
-                    if not seg:
-                        continue
-                    if CAS_NUMBER_RE.search(seg) or re.fullmatch(r"[\d,\-\s]+", seg) and "-" in seg:
-                        prev["cas"] = _merge_annex13_cas(prev["cas"], seg)
-                    elif ANNEX13_QTY_HINT_RE.search(seg) or seg.startswith("(저장"):
-                        prev["qty"] = _merge_annex13_qty(prev["qty"], seg)
-                    else:
-                        prev["name"] = _append_cell_line(prev["name"], seg)
-            return
-
-        # 4열 이상인 경우
-        c0 = cleaned[0]
-        c1 = cleaned[1] if len(cleaned) > 1 else ""
-        c2 = cleaned[2] if len(cleaned) > 2 else ""
-        c3 = " ".join(cleaned[3:]).strip() if len(cleaned) > 3 else ""
-
-        # 새 번호 행(1 ~ 99) 시작
-        if re.fullmatch(r"\d{1,2}\.?", c0):
-            # 간혹 1·2번에서 c2에 '제조·취급: 5,000...'이 들어가고 c3가 빈 경우 보정
-            if not c3 and c2 and (ANNEX13_QTY_HINT_RE.search(c2) and not CAS_NUMBER_RE.search(c2)):
-                c3, c2 = c2, ""
-            rows.append({"num": c0.rstrip("."), "name": c1, "cas": c2, "qty": c3})
-            return
-
-        # 번호가 없는 연속 줄 (긴 물질명, 여러 줄 CAS번호, (저장: 200,000) 등) → 직전 행에 병합
-        if rows:
-            prev = rows[-1]
-            if c0 and not re.fullmatch(r"[-─]+", c0):
-                # c0에 우연히 물질명 조각이 밀려 들어온 경우 보존
-                prev["name"] = _append_cell_line(prev["name"], c0)
-            if c1:
-                if CAS_NUMBER_RE.search(c1) and not re.search(r"[가-힣]", c1):
-                    prev["cas"] = _merge_annex13_cas(prev["cas"], c1)
-                else:
-                    prev["name"] = _append_cell_line(prev["name"], c1)
-            if c2:
-                if (ANNEX13_QTY_HINT_RE.search(c2) or c2.startswith("(저장")) and not CAS_NUMBER_RE.search(c2):
-                    prev["qty"] = _merge_annex13_qty(prev["qty"], c2)
-                else:
-                    prev["cas"] = _merge_annex13_cas(prev["cas"], c2)
-            if c3:
-                if CAS_NUMBER_RE.search(c3) and not ANNEX13_QTY_HINT_RE.search(c3):
-                    prev["cas"] = _merge_annex13_cas(prev["cas"], c3)
-                else:
-                    prev["qty"] = _merge_annex13_qty(prev["qty"], c3)
-
-    # [전략 1] 파이프(| / │) 기반 행 파싱
-    pipe_lines = [ln for ln in raw_lines if not PURE_BORDER_LINE_RE.match(ln.strip())]
-    has_pipes = any(("│" in ln or "|" in ln) for ln in pipe_lines)
-
-    if has_pipes:
-        for ln in pipe_lines:
-            s = ln.strip()
-            if not s:
-                continue
-            if "│" in s or "|" in s:
-                cells = _split_pipe_cells(s)
-                if not cells or all(re.fullmatch(r"[:\-\s─━]*", c) for c in cells):
-                    continue
-                # 좌·우 2단 병렬 8열 표(4열 + 4열) 대응
-                if len(cells) == 8:
-                    _process_4col_chunk(cells[:4])
-                    _process_4col_chunk(cells[4:8])
-                elif len(cells) >= 3:
-                    _process_4col_chunk(cells)
-                elif len(cells) == 2 and rows:
-                    # 2조각 연속 줄(예: [CAS 계속, 규정량 계속] 또는 [물질명 계속, CAS 계속])
-                    _process_4col_chunk(["", cells[0], cells[1], ""])
-            elif rows:
-                # 파이프 없이 단독 줄로 떨어진 연속 텍스트(예: (저장: 200,000), 추가 CAS번호)
-                if CAS_NUMBER_RE.search(s) and not re.search(r"[가-힣]", s):
-                    rows[-1]["cas"] = _merge_annex13_cas(rows[-1]["cas"], s)
-                elif "(저장" in s or "제조" in s or "취급" in s:
-                    rows[-1]["qty"] = _merge_annex13_qty(rows[-1]["qty"], s)
-                elif len(s) <= 45 and not re.match(r"^[0-9]+\.\s", s):
-                    rows[-1]["name"] = _append_cell_line(rows[-1]["name"], s)
-
-    # [전략 2] 파이프가 없거나 1차 파싱이 0건일 때 평문 텍스트에서 번호·CAS·규정량 추출 폴백
-    if not rows:
-        flat_lines = [re.sub(r"\s+", " ", _clean_cell_box_artifacts(ln)).strip() for ln in pipe_lines]
-        joined_plain = "\n".join([ln for ln in flat_lines if ln])
-        # 줄 시작 또는 공백 뒤 '번호 물질명 ...' 패턴으로 분할
-        item_chunks = re.split(r"(?m)(?=^\s*\d{1,2}\s+(?:인화성|[가-힣A-Za-z]))", joined_plain)
-        for chunk in item_chunks:
-            chunk = re.sub(r"\s+", " ", chunk).strip()
-            m_num = re.match(r"^(\d{1,2})\s+(.+)$", chunk)
-            if not m_num:
-                continue
-            num_str, rest = m_num.group(1), m_num.group(2).strip()
-            if int(num_str) < 1 or int(num_str) > 99:
-                continue
-
-            # 규정량 추출 (1·2번 취급·저장 형식 우선, 그 외 끝의 숫자)
-            qty_str = ""
-            m_special_qty = re.search(r"(제조[·ㆍ]?취급\s*[:：]?\s*[\d,]+\s*\(\s*저장\s*[:：]?\s*[\d,]+\s*\))", rest)
-            if m_special_qty:
-                qty_str = m_special_qty.group(1)
-                rest = (rest[: m_special_qty.start()] + " " + rest[m_special_qty.end() :]).strip()
-            else:
-                m_tail_qty = re.search(r"\b(\d{1,3}(?:,\d{3})+|\d{2,6})\s*$", rest)
-                if m_tail_qty:
-                    qty_str = m_tail_qty.group(1)
-                    rest = rest[: m_tail_qty.start()].strip()
-
-            # 모든 CAS번호 추출 (원본 순서 그대로 쉼표 연결)
-            cas_list = CAS_NUMBER_RE.findall(rest)
-            cas_str = ", ".join(cas_list)
-            name_str = CAS_NUMBER_RE.sub("", rest)
-            name_str = re.sub(r"[,;\s]+$", "", re.sub(r"\s{2,}", " ", name_str)).strip(" ,;")
-            if name_str or qty_str or cas_str:
-                rows.append({"num": num_str, "name": name_str, "cas": cas_str, "qty": qty_str})
-
-    # 최종 정리: 빈 CAS는 '-' 표기, 1·2번 규정량 보기 좋게 유지(숫자 무수정)
-    cleaned_rows: List[Dict[str, str]] = []
-    for r in rows:
-        name = re.sub(r"\s+", " ", r.get("name", "")).strip()
-        cas = re.sub(r"\s*,\s*", ", ", r.get("cas", "")).strip(" ,")
-        qty = r.get("qty", "").strip()
-        if not name and not cas and not qty:
+    # 2) 모든 1~51 후보 숫자 토큰 수집 (소수·쉼표숫자·하이픈숫자·농도% 배제)
+    candidates: List[Tuple[int, int, int]] = []  # (num_int, match_start, num_end)
+    for m in re.finditer(r"(?:^|\s)(\d{1,2})(?=\s+)", body_norm):
+        num_str = m.group(1)
+        num_val = int(num_str)
+        if num_val < 1 or num_val > 51:
             continue
-        cleaned_rows.append(
+        num_start = m.start(1)
+        num_end = m.end(1)
+        if _is_valid_annex13_row_start(body_norm, num_start, num_end):
+            candidates.append((num_val, num_start, num_end))
+
+    if not candidates:
+        return []
+
+    # 3) 순차 번호(prev + 1 우선, 누락 시 다음 최소 유효 번호)로 실제 행 시작 경계 확정
+    boundaries: List[Tuple[int, int, int]] = []
+    search_idx = 0
+    expected = 1
+
+    # 1번이 있으면 1번부터 시작, 없으면 1~51 중 가장 먼저 나오는 유효 번호부터 시작
+    first_one = next((i for i, c in enumerate(candidates) if c[0] == 1), None)
+    if first_one is not None:
+        boundaries.append(candidates[first_one])
+        search_idx = first_one + 1
+        expected = 2
+    else:
+        boundaries.append(candidates[0])
+        search_idx = 1
+        expected = candidates[0][0] + 1
+
+    while expected <= 51 and search_idx < len(candidates):
+        # 우선: 정확히 expected(= 이전 번호 + 1)인 후보 탐색
+        exact_matches = [
+            i for i in range(search_idx, len(candidates)) if candidates[i][0] == expected
+        ]
+        if exact_matches:
+            # 여러 후보가 있으면 직전 텍스트가 규정량 숫자·닫는괄호·kg로 끝나는 후보를 우선 선택
+            chosen_i = exact_matches[0]
+            for ci in exact_matches:
+                pos = candidates[ci][1]
+                prev_tail = body_norm[max(0, pos - 24) : pos].strip()
+                if re.search(r"(?:[\d,]|\)|kg|저장\s*:|취급\s*:)\s*$", prev_tail):
+                    chosen_i = ci
+                    break
+            boundaries.append(candidates[chosen_i])
+            search_idx = chosen_i + 1
+            expected += 1
+            continue
+
+        # 누락 번호 대비: expected보다 큰 번호 중 가장 작은 번호로 안전 점프
+        future_larger = [
+            (candidates[i][0], i)
+            for i in range(search_idx, len(candidates))
+            if candidates[i][0] > expected - 1
+        ]
+        if not future_larger:
+            break
+        next_min_num = min(n for n, _ in future_larger)
+        chosen_i = next(i for n, i in future_larger if n == next_min_num)
+        boundaries.append(candidates[chosen_i])
+        search_idx = chosen_i + 1
+        expected = next_min_num + 1
+
+    # 4) 확정된 경계별로 [규정량(kg)], [CAS번호], [유해·위험물질] 토큰 추출
+    rows: List[Dict[str, str]] = []
+    for idx, (num_val, _, num_end) in enumerate(boundaries):
+        slice_end = boundaries[idx + 1][1] if idx + 1 < len(boundaries) else len(body_norm)
+        segment = body_norm[num_end:slice_end].strip()
+        if not segment:
+            continue
+
+        # (a) 규정량 추출 (정방향 → 역순 → 끝단 숫자 폴백)
+        qty_str = ""
+        m_qty = ANNEX13_QTY_STD_RE.search(segment)
+        if m_qty:
+            qty_str = re.sub(r"\s+", " ", m_qty.group(0)).strip()
+            segment = (segment[: m_qty.start()] + " " + segment[m_qty.end() :]).strip()
+        else:
+            m_qty_rev = ANNEX13_QTY_REV_RE.search(segment)
+            if m_qty_rev:
+                qty_str = re.sub(r"\s+", " ", m_qty_rev.group(0)).strip()
+                segment = (segment[: m_qty_rev.start()] + " " + segment[m_qty_rev.end() :]).strip()
+
+        # (b) CAS번호 추출 (쉼표로 이어진 다중 CAS 포함 전부 수집, 없으면 '-')
+        cas_matches = ANNEX13_CAS_GROUP_RE.findall(segment)
+        cas_tokens: List[str] = []
+        for cm in cas_matches:
+            for single_cas in re.split(r"\s*,\s*", cm):
+                sc = single_cas.strip()
+                if sc and sc not in cas_tokens:
+                    cas_tokens.append(sc)
+        cas_str = ", ".join(cas_tokens) if cas_tokens else "-"
+        if cas_matches:
+            segment = ANNEX13_CAS_GROUP_RE.sub(" ", segment)
+
+        # (c) 위에서 '제조·취급' 키워드 없이 숫자만 남은 규정량(예: 5,000 / 200,000) 폴백 추출
+        if not qty_str:
+            m_tail_num = re.search(r"(?:^|\s)(\d{1,3}(?:,\d{3})+|\d{2,6})\s*$", segment)
+            if m_tail_num:
+                qty_str = m_tail_num.group(1).strip()
+                segment = segment[: m_tail_num.start()].strip()
+
+        # (d) 나머지 텍스트에서 파이프/단독 하이픈·쉼표 정리 → 유해·위험물질명
+        name_str = re.sub(r"[|│]+", " ", segment)
+        name_str = re.sub(r"\s*,\s*(?=,|$)", "", name_str)
+        name_str = re.sub(r"\s+-\s*$", "", name_str)
+        name_str = re.sub(r"^\s*-\s+", "", name_str)
+        name_str = re.sub(r"\s+", " ", name_str).strip(" ,;-")
+
+        rows.append(
             {
-                "num": r.get("num", "").strip(),
-                "name": name or "-",
-                "cas": cas or "-",
-                "qty": qty or "-",
+                "num": str(num_val),
+                "name": name_str or "-",
+                "cas": cas_str,
+                "qty": qty_str or "-",
             }
         )
-    return cleaned_rows
+
+    return rows
 
 
 def _render_annex13_notes_html(notes_text: str, keyword: str) -> Tuple[str, int]:
     """
-    [별표 13] 하단 '비고' 영역(1~8번, 7번 가·나목 산식 및 C/T 설명 포함)을
-    물질 표와 분리된 독립 비고 섹션 HTML로 깔끔하게 줄바꿈해 렌더링합니다.
+    [별표 13] 하단 '비고' 영역(1~8번, 7번 가·나목 산식, 주) 및 C/T 설명 포함)을
+    물질 표와 분리된 독립 안내 카드 HTML로 깔끔하게 줄바꿈해 렌더링합니다.
     """
     if not notes_text or not notes_text.strip():
         return "", 0
@@ -3850,14 +3856,14 @@ def _render_annex13_notes_html(notes_text: str, keyword: str) -> Tuple[str, int]
             cleaned_lines.append(c)
 
     joined = "\n".join(cleaned_lines)
-    # 맨 앞 '비고' 라벨 분리
     joined = re.sub(r"^\s*\[?\s*비\s*고\s*\]?\s*[:.]?\s*", "", joined).strip()
     if not joined:
         return "", 0
 
-    # 1.~8. 번호 항목, 가./나. 하위 목, 산식(R = ...), C/T 설명 앞 줄바꿈 정리 (원문 무수정)
-    joined = re.sub(r"(?<!\n)\s+(?=[1-9]\.\s+)", "\n", joined)
+    # 1.~8. 번호 항목, 가./나. 하위 목, 주), 산식(R = ...), C/T 설명 앞 줄바꿈 정리 (원문 무수정)
+    joined = re.sub(r"(?<!\n)\s+(?=[1-8]\.\s+)", "\n", joined)
     joined = re.sub(r"(?<!\n)\s+(?=[가나다라]\.\s+)", "\n", joined)
+    joined = re.sub(r"(?<!\n)\s+(?=주\)\s*)", "\n", joined)
     joined = re.sub(r"(?<!\n)\s+(?=(?:R\s*=|단,\s*C|여기서\s*C|C\s*[:：=]|T\s*[:：=]))", "\n", joined)
 
     html_parts: List[str] = ['<div class="annex13-notes-title">📌 비고 (적용 기준 및 합산 산식)</div>']
@@ -3869,10 +3875,8 @@ def _render_annex13_notes_html(notes_text: str, keyword: str) -> Tuple[str, int]
 
         if re.match(r"^(?:R\s*=|C\d*\s*/\s*T\d*)", ln):
             html_parts.append(f'<div class="annex13-formula-box">{ln_html}</div>')
-        elif re.match(r"^[가나다라]\.\s*", ln) or re.match(r"^(?:[CT]\d*\s*[:：=]|여기서\s*[CT]|단,\s*)", ln):
+        elif re.match(r"^(?:[가나다라]\.\s*|주\)\s*)", ln) or re.match(r"^(?:[CT]\d*\s*[:：=]|여기서\s*[CT]|단,\s*)", ln):
             html_parts.append(f'<div class="annex13-note-sub">{ln_html}</div>')
-        elif re.match(r"^\d+\.\s*", ln):
-            html_parts.append(f'<div class="annex13-note-item"><strong>{ln_html}</strong></div>' if len(ln) < 30 else f'<div class="annex13-note-item">{ln_html}</div>')
         else:
             html_parts.append(f'<div class="annex13-note-item">{ln_html}</div>')
 
@@ -3886,7 +3890,7 @@ def _try_render_annex13_html(
 ) -> Tuple[Optional[str], int]:
     """
     [별표 13] 유해·위험물질 규정량 전용 HTML 렌더러입니다.
-    - 상단 제목(차분한 크기) + PDF/HWP 링크 + 정돈된 4열 표(번호 | 유해·위험물질 | CAS번호 | 규정량(kg)) + 분리된 비고(1~8번)
+    - 상단 제목(차분한 크기) + PDF/HWP 링크 + 정돈된 4열 표(번호 | 유해·위험물질 | CAS번호 | 규정량(kg)) + 분리된 비고 카드(1~8번)
     - 파싱된 물질 행이 0건이면 None을 반환해 기본 렌더러로 안전하게 폴백합니다.
     """
     header_lines, table_text, notes_text = _split_annex13_parts(raw_text)
@@ -3917,7 +3921,7 @@ def _try_render_annex13_html(
             total_hits += h
             blocks.append(f'<div class="reg-para">• {txt_h}</div>')
 
-    blocks.append(f'<div class="annex-major-head">🧪 유해·위험물질 규정량 표 (확인된 항목 {len(substance_rows)}건)</div>')
+    blocks.append(f'<div class="annex-major-head">🧪 유해·위험물질 규정량 표 (총 {len(substance_rows)}건)</div>')
 
     # 2) 정돈된 4열 표: 번호 | 유해·위험물질 | CAS번호 | 규정량(kg)
     trs: List[str] = []
@@ -3925,7 +3929,8 @@ def _try_render_annex13_html(
         num_h, h0 = _format_inline_markdown_safe(row["num"], keyword)
         name_h, h1 = _format_inline_markdown_safe(row["name"], keyword)
         cas_h, h2 = _format_inline_markdown_safe(row["cas"], keyword)
-        qty_lines = [q.strip() for q in row["qty"].splitlines() if q.strip()]
+        qty_display = re.sub(r"\s*\(\s*저장\s*[:：]", "\n(저장:", row["qty"])
+        qty_lines = [q.strip() for q in qty_display.splitlines() if q.strip()]
         qty_parts = []
         h3 = 0
         for ql in qty_lines:
@@ -3945,7 +3950,7 @@ def _try_render_annex13_html(
     )
     blocks.append(table_html)
 
-    # 3) 분리된 '비고' 영역 (1~8번, 7번 산식 및 C/T 설명)
+    # 3) 분리된 '비고' 영역 (1~8번, 7번 가·나목 산식, 주) 및 C/T 설명)
     if notes_text:
         notes_html, h_notes = _render_annex13_notes_html(notes_text, keyword)
         total_hits += h_notes
