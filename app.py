@@ -12,6 +12,7 @@
 from datetime import date, datetime, timedelta, timezone
 import hmac
 import html
+import json
 import random
 import re
 import time
@@ -391,6 +392,129 @@ MOBILE_CSS = """
         margin-top: 0.2rem;
         margin-bottom: 0.5rem;
     }
+    /* 개정내용 분석 카드 및 신·구법 대비표 모바일 반응형 스타일 */
+    .amend-meta-box {
+        background-color: #f8fafc;
+        border: 1px solid #cbd5e1;
+        border-radius: 10px;
+        padding: 0.65rem 0.8rem;
+        margin: 0.35rem 0 0.6rem 0;
+        font-size: 0.86rem;
+        line-height: 1.55;
+        color: #1e293b;
+        word-break: keep-all;
+        overflow-wrap: anywhere;
+    }
+    .amend-stat-bar {
+        display: flex;
+        flex-wrap: wrap;
+        gap: 0.35rem;
+        margin: 0.35rem 0 0.55rem 0;
+    }
+    .amend-table-wrap {
+        width: 100%;
+        max-width: 100%;
+        overflow-x: auto;
+        max-height: 520px;
+        overflow-y: auto;
+        border: 1px solid #cbd5e1;
+        border-radius: 10px;
+        margin: 0.45rem 0 0.6rem 0;
+        -webkit-overflow-scrolling: touch;
+    }
+    .amend-table {
+        width: 100%;
+        border-collapse: collapse;
+        font-size: 0.84rem;
+        line-height: 1.52;
+        background-color: #ffffff;
+        table-layout: fixed;
+    }
+    .amend-table th {
+        position: sticky;
+        top: 0;
+        z-index: 1;
+        background-color: #f1f5f9;
+        color: #0f172a;
+        font-weight: 700;
+        text-align: left;
+        padding: 0.48rem 0.5rem;
+        border-bottom: 1px solid #cbd5e1;
+        border-right: 1px solid #e2e8f0;
+        white-space: nowrap;
+    }
+    .amend-table td {
+        padding: 0.45rem 0.5rem;
+        border-bottom: 1px solid #e2e8f0;
+        border-right: 1px solid #e2e8f0;
+        vertical-align: top;
+        word-break: keep-all;
+        overflow-wrap: anywhere;
+    }
+    .amend-table tr:nth-child(even) td {
+        background-color: #f8fafc;
+    }
+    .amend-table th:nth-child(1),
+    .amend-col-no {
+        width: 17%;
+        font-weight: 700;
+        color: #0f172a;
+    }
+    .amend-table th:nth-child(2),
+    .amend-col-type {
+        width: 11%;
+        text-align: center;
+    }
+    .amend-table th:nth-child(3),
+    .amend-table th:nth-child(4),
+    .amend-col-text {
+        width: 36%;
+    }
+    .amend-cell-scroll {
+        max-height: 185px;
+        overflow-y: auto;
+        white-space: normal;
+        word-break: keep-all;
+        overflow-wrap: anywhere;
+        padding-right: 0.2rem;
+    }
+    .diff-badge {
+        display: inline-block;
+        padding: 0.12rem 0.42rem;
+        border-radius: 999px;
+        font-size: 0.76rem;
+        font-weight: 700;
+        white-space: nowrap;
+    }
+    .diff-badge-rev {
+        background-color: #fef3c7;
+        color: #92400e;
+        border: 1px solid #f59e0b;
+    }
+    .diff-badge-add {
+        background-color: #dcfce7;
+        color: #166534;
+        border: 1px solid #22c55e;
+    }
+    .diff-badge-del {
+        background-color: #fee2e2;
+        color: #991b1b;
+        border: 1px solid #ef4444;
+    }
+    .diff-badge-same {
+        background-color: #f1f5f9;
+        color: #475569;
+        border: 1px solid #cbd5e1;
+    }
+    .amend-empty-box {
+        padding: 0.85rem;
+        border: 1px dashed #cbd5e1;
+        border-radius: 8px;
+        color: #475569;
+        font-size: 0.88rem;
+        text-align: center;
+        background-color: #f8fafc;
+    }
     @media (max-width: 640px) {
         .block-container {
             padding-top: 3.35rem !important;
@@ -407,6 +531,17 @@ MOBILE_CSS = """
         div.stButton > button, div.stFormSubmitButton > button, div.stDownloadButton > button {
             min-height: 44px;
             font-size: 0.94rem;
+        }
+        .amend-table {
+            min-width: 540px;
+            font-size: 0.8rem;
+        }
+        .amend-table th,
+        .amend-table td {
+            padding: 0.38rem 0.4rem;
+        }
+        .amend-cell-scroll {
+            max-height: 150px;
         }
     }
 </style>
@@ -545,6 +680,21 @@ def get_neon_engine(db_url: str) -> Engine:
         ALTER TABLE saved_regulations ADD COLUMN IF NOT EXISTS last_checked_at TIMESTAMP;
         ALTER TABLE saved_regulations ADD COLUMN IF NOT EXISTS update_needed BOOLEAN DEFAULT FALSE;
         ALTER TABLE saved_regulations ADD COLUMN IF NOT EXISTS latest_notice TEXT;
+
+        CREATE TABLE IF NOT EXISTS regulation_amendment_analyses (
+            id SERIAL PRIMARY KEY,
+            doc_key TEXT NOT NULL UNIQUE,
+            title TEXT NOT NULL,
+            comparison_sig TEXT NOT NULL,
+            old_version_label TEXT,
+            new_version_label TEXT,
+            comparison_json TEXT NOT NULL,
+            analysis_markdown TEXT NOT NULL,
+            model_name TEXT,
+            updated_at TIMESTAMP DEFAULT NOW()
+        );
+        CREATE INDEX IF NOT EXISTS idx_amendment_analyses_doc_key
+            ON regulation_amendment_analyses (doc_key);
         """
     )
     with engine.begin() as conn:
@@ -907,6 +1057,94 @@ def delete_saved_regulation(reg_id: int) -> None:
     engine = get_neon_engine(get_secret("NEON_DATABASE_URL"))
     with engine.begin() as conn:
         conn.execute(text("DELETE FROM saved_regulations WHERE id = :id"), {"id": reg_id})
+
+
+def fetch_cached_amendment_analysis(doc_key: str) -> Optional[Dict[str, Any]]:
+    """
+    Neon DB의 regulation_amendment_analyses 테이블에서 특정 doc_key의
+    캐시된 개정내용 분석 및 신·구법 대비표를 조회합니다.
+    """
+    clean_key = (doc_key or "").strip()
+    if not clean_key:
+        return None
+    engine = get_neon_engine(get_secret("NEON_DATABASE_URL"))
+    query_sql = text(
+        """
+        SELECT id, doc_key, title, comparison_sig, old_version_label,
+               new_version_label, comparison_json, analysis_markdown,
+               model_name, updated_at
+        FROM regulation_amendment_analyses
+        WHERE doc_key = :doc_key
+        LIMIT 1;
+        """
+    )
+    with engine.connect() as conn:
+        row = conn.execute(query_sql, {"doc_key": clean_key}).mappings().first()
+    if not row:
+        return None
+
+    record = dict(row)
+    try:
+        parsed_rows = json.loads(record.get("comparison_json") or "[]")
+        record["comparison_rows"] = parsed_rows if isinstance(parsed_rows, list) else []
+    except Exception:
+        record["comparison_rows"] = []
+    return record
+
+
+def upsert_amendment_analysis(
+    doc_key: str,
+    title: str,
+    comparison_sig: str,
+    old_version_label: str,
+    new_version_label: str,
+    comparison_rows: List[Dict[str, str]],
+    analysis_markdown: str,
+    model_name: str,
+) -> int:
+    """
+    생성된 신·구법 대비표와 Gemini 개정내용 분석 결과를 Neon DB에 캐시 저장(UPSERT)하여
+    동일 항목 재선택 시 AI 중복 호출을 방지합니다.
+    """
+    engine = get_neon_engine(get_secret("NEON_DATABASE_URL"))
+    comp_json = json.dumps(comparison_rows, ensure_ascii=False)
+    upsert_sql = text(
+        """
+        INSERT INTO regulation_amendment_analyses (
+            doc_key, title, comparison_sig, old_version_label, new_version_label,
+            comparison_json, analysis_markdown, model_name, updated_at
+        )
+        VALUES (
+            :doc_key, :title, :comparison_sig, :old_version_label, :new_version_label,
+            :comparison_json, :analysis_markdown, :model_name, NOW()
+        )
+        ON CONFLICT (doc_key) DO UPDATE SET
+            title = EXCLUDED.title,
+            comparison_sig = EXCLUDED.comparison_sig,
+            old_version_label = EXCLUDED.old_version_label,
+            new_version_label = EXCLUDED.new_version_label,
+            comparison_json = EXCLUDED.comparison_json,
+            analysis_markdown = EXCLUDED.analysis_markdown,
+            model_name = EXCLUDED.model_name,
+            updated_at = NOW()
+        RETURNING id;
+        """
+    )
+    with engine.begin() as conn:
+        res = conn.execute(
+            upsert_sql,
+            {
+                "doc_key": doc_key.strip(),
+                "title": title.strip(),
+                "comparison_sig": comparison_sig.strip(),
+                "old_version_label": (old_version_label or "").strip(),
+                "new_version_label": (new_version_label or "").strip(),
+                "comparison_json": comp_json,
+                "analysis_markdown": (analysis_markdown or "").strip(),
+                "model_name": (model_name or "").strip(),
+            },
+        )
+        return int(res.scalar_one())
 
 
 # ------------------------------------------------------------------------------
@@ -3831,6 +4069,598 @@ def refresh_saved_regulation_from_api(reg: Dict[str, Any]) -> Tuple[int, int, st
     return saved_id, char_len, latest_meta["effective_date"]
 
 
+# ------------------------------------------------------------------------------
+# [블록 9-4] 개정내용 분석 및 신·구법 대비표 생성 엔진 (국가법령정보센터 연혁·최신 + Gemini 근거 제한)
+# 비유: 기존 저장본(구법)과 최신 개정본(신법) 또는 직전 연혁본을 조문·별표별로 나란히 펼쳐 놓고
+#       어느 조문이 개정·신설·삭제되었는지 표로 만든 뒤, 원문에 적힌 사실만 요약해 DB에 저장합니다.
+# ------------------------------------------------------------------------------
+NO_OLD_SOURCE_NOTICE = (
+    "비교할 이전(구법) 원문이 아직 확보되지 않았습니다. "
+    "최신 원문 저장 후 다음 개정 시 비교하거나 원문 보관함에서 확인해 주세요."
+)
+
+AMENDMENT_ANALYSIS_SYSTEM_INSTRUCTION = """너는 산업안전지도사의 법령 개정 검토를 보좌하는 전문 법규 분석 서기다.
+반드시 제공된 신·구법 원문 및 대비표에 명시된 내용만 근거로 작성하고, 원문에 없는 조문·수치·해석은 절대 추측하거나 추가하지 말 것.
+
+[출력 형식 (마크다운)]
+### 1. 핵심 변경 요약
+- 이번 개정의 핵심 골자를 2~4개 불릿으로 간결하게 정리 (확인된 조문번호/별표번호 명시)
+
+### 2. 적용 대상·기준·기한 등 주요 변화
+- 적용 대상, 수치·규정량·설비기준, 신고·제출·점검 기한, 행정처분/벌칙 등 신·구법 대비표에서 확인된 변화만 항목별로 정리
+- 대비표에 해당 변화가 없으면 억지로 지어내지 말고 "제공된 신·구법 대비표에서 해당 변경사항 미확인"으로 표기
+
+### 3. 현장 확인 포인트
+- 사업장·현장 점검 시 이 개정 조문/별표에 맞춰 실무자가 즉시 확인해야 할 체크 항목 3~5개 (근거 조문번호 함께 표기)
+
+[엄격 규칙]
+- 제공된 신·구법 원문 및 대비표에 명시된 내용만 근거로 작성하고, 원문에 없는 조문·수치·해석은 절대 추측하거나 추가하지 말 것.
+- 스마트폰 화면에서도 읽기 편하게 간결한 문장으로 작성할 것."""
+
+
+def _fetch_previous_law_history_meta(
+    title: str,
+    api_target: str,
+    oc_code: str,
+    current_mst_id: str = "",
+    current_eff_date: str = "",
+    stored_law_id: str = "",
+) -> Optional[Dict[str, Any]]:
+    """
+    국가법령정보센터 연혁 목록(lawSearch.do, nw=2 연혁)에서 현재 최신본 직전 차수의
+    이전(구법) 법령·행정규칙 메타정보를 조회합니다.
+    """
+    clean_title = (title or "").strip()
+    if not clean_title:
+        return None
+
+    name_field = "법령명한글" if api_target == "law" else "행정규칙명"
+    mst_field = "법령일련번호" if api_target == "law" else "행정규칙일련번호"
+    id_field = "법령ID" if api_target == "law" else "행정규칙ID"
+    norm_target_title = re.sub(r"\s+", "", clean_title)
+    cur_eff_digits = int(re.sub(r"\D", "", current_eff_date or "") or "99999999")
+
+    # nw=2(연혁) 우선 시도, 결과가 비면 nw=1,2(현행+연혁) 보조 시도
+    raw_entries: List[Dict[str, Any]] = []
+    for nw_val in ("2", "1,2"):
+        params = clean_request_params(
+            {
+                "OC": oc_code,
+                "target": api_target,
+                "type": "JSON",
+                "search": 1,
+                "query": clean_title,
+                "nw": nw_val,
+                "display": 30,
+            }
+        )
+        resp, _, _, http_err, _ = http_get_safe_with_debug(LAW_SEARCH_URL, params=params, timeout=(5, 15))
+        if http_err or resp is None:
+            continue
+        parsed, parse_err = safe_parse_json_or_xml(resp)
+        if parse_err or not parsed:
+            continue
+        found_list, _, struct_err = _extract_law_list_or_error(parsed, api_target)
+        if not struct_err and found_list:
+            raw_entries = found_list
+            break
+
+    if not raw_entries:
+        return None
+
+    candidates: List[Tuple[int, int, int, Dict[str, Any]]] = []
+    for entry in raw_entries:
+        if not isinstance(entry, dict):
+            continue
+        e_title = str(entry.get(name_field) or "").strip()
+        e_id = str(entry.get(id_field) or "").strip()
+        e_mst = str(entry.get(mst_field) or "").strip()
+        if not e_mst or (current_mst_id and e_mst == current_mst_id):
+            continue
+
+        id_matched = bool(stored_law_id and e_id and e_id == stored_law_id)
+        title_matched = bool(e_title and re.sub(r"\s+", "", e_title) == norm_target_title)
+        if not id_matched and not title_matched:
+            continue
+
+        e_eff_digits = int(re.sub(r"\D", "", str(entry.get("시행일자") or "")) or "0")
+        e_prom_digits = int(re.sub(r"\D", "", str(entry.get("공포일자") or entry.get("발령일자") or "")) or "0")
+        e_status = str(entry.get("현행연혁코드") or "").strip()
+
+        # 현재 버전보다 미래(시행예정)는 구법 후보에서 제외
+        if "예정" in e_status:
+            continue
+        if cur_eff_digits < 99999999 and e_eff_digits > cur_eff_digits:
+            continue
+
+        # 연혁/이전 시행일 중 가장 최신(직전 개정 차수)을 우선 선택
+        is_hist_rank = 0 if e_status == "연혁" else 1
+        candidates.append((is_hist_rank, -e_eff_digits, -e_prom_digits, entry))
+
+    if not candidates:
+        return None
+
+    candidates.sort(key=lambda x: (x[0], x[1], x[2]))
+    best = candidates[0][3]
+
+    mst_id = str(best.get(mst_field) or "").strip()
+    law_id = str(best.get(id_field) or "").strip()
+    prev_title = str(best.get(name_field) or clean_title).strip()
+    category = str(
+        best.get("법령구분명")
+        or best.get("행정규칙종류")
+        or ("법령" if api_target == "law" else "행정규칙/고시")
+    ).strip()
+    eff_date = format_yyyymmdd(best.get("시행일자") or "")
+    prom_date = format_yyyymmdd(best.get("공포일자") or best.get("발령일자") or "")
+    prom_no = str(best.get("공포번호") or best.get("발령번호") or "").strip()
+    prom_info = f"제{prom_no}호 ({prom_date})" if prom_no else prom_date
+    rev_type = str(best.get("제개정구분명") or best.get("현행연혁코드") or "연혁").strip()
+    detail_link = str(best.get("법령상세링크") or best.get("행정규칙상세링크") or "").strip()
+    web_link = _build_law_web_link(api_target, mst_id, prev_title, detail_link)
+
+    return {
+        "api_target": api_target,
+        "mst_id": mst_id,
+        "law_id": law_id,
+        "title": prev_title,
+        "category": category,
+        "effective_date": eff_date,
+        "prom_date": prom_date,
+        "prom_no": prom_no,
+        "promulgation_info": prom_info,
+        "rev_type": rev_type,
+        "link": web_link,
+    }
+
+
+def _fetch_full_text_for_law_meta(meta: Dict[str, Any]) -> str:
+    """법령·행정규칙 메타 dict로 lawService.do 전체 원문을 수집합니다."""
+    item = {
+        "source": "국가법령정보센터",
+        "title": meta["title"],
+        "category": meta["category"],
+        "effective_date": meta["effective_date"],
+        "promulgation_info": meta["promulgation_info"],
+        "rev_type": meta["rev_type"],
+        "link": meta["link"],
+        "api_target": meta["api_target"],
+        "mst_id": meta["mst_id"],
+        "law_id": meta["law_id"],
+    }
+    return collect_full_regulation_text_for_save(item)
+
+
+def fetch_old_and_new_regulation_texts(
+    reg: Dict[str, Any],
+    progress_callback=None,
+) -> Dict[str, Any]:
+    """
+    선택된 법령·고시 항목의 신·구법 원문 텍스트를 확보합니다.
+    1) DB 저장 원문이 구법이고 API에 최신 개정본이 있으면: [구법=DB 저장본] vs [신법=API 최신본]
+    2) DB 저장 원문이 이미 최신본이거나 비어 있으면: 국가법령정보센터 연혁 목록에서 직전 차수 원문을 찾아
+       [구법=직전 연혁본] vs [신법=최신 현행본]으로 대조
+    3) 비교할 이전(구법) 원문을 확보하지 못하면 추측하지 않고 status='no_old_source' 반환
+    """
+    oc_code = get_secret("LAW_API_OC")
+    api_target, stored_law_id, stored_mst_id = _infer_law_api_meta_from_saved_row(reg)
+    title = str(reg.get("title") or "").strip()
+
+    if not api_target:
+        return {"status": "no_old_source", "message": NO_OLD_SOURCE_NOTICE}
+    if not oc_code or "여기에_" in oc_code:
+        return {
+            "status": "error",
+            "message": "`LAW_API_OC`가 설정되지 않아 국가법령정보센터 최신·연혁 원문을 조회할 수 없습니다.",
+        }
+
+    if progress_callback:
+        progress_callback(f"🔎 '{title}' 최신 법령 정보 조회 중...")
+
+    latest_meta, err_msg = _fetch_latest_law_meta(
+        title=title,
+        api_target=api_target,
+        oc_code=oc_code,
+        stored_law_id=stored_law_id,
+    )
+    if err_msg or not latest_meta:
+        return {"status": "error", "message": f"국가법령정보센터 최신 정보 조회 실패: {err_msg}"}
+
+    stored_full = str(reg.get("full_text") or "").strip()
+    stored_eff, stored_prom = extract_reg_dates(reg)
+    is_db_older, _ = compare_saved_regulation_with_latest(reg, latest_meta)
+
+    # [경로 1] DB에 이전 원문이 있고 최신 개정본과 버전이 다른 경우 → DB(구법) vs API 최신(신법)
+    if stored_full and (bool(reg.get("update_needed")) or is_db_older):
+        if progress_callback:
+            progress_callback(f"📥 '{title}' 최신 개정 원문(신법) 수집 중...")
+        new_full = _fetch_full_text_for_law_meta(latest_meta)
+        old_label = f"기존 DB 저장본 (시행 {stored_eff}, 공포 {stored_prom})"
+        new_label = f"최신 현행본 (시행 {latest_meta['effective_date']}, {latest_meta['promulgation_info']})"
+        comp_sig = f"db_{stored_eff}_{stored_mst_id or 'na'}__VS__api_{latest_meta['effective_date']}_{latest_meta['mst_id']}"
+        return {
+            "status": "ok",
+            "old_text": stored_full,
+            "new_text": new_full,
+            "old_label": old_label,
+            "new_label": new_label,
+            "comparison_sig": comp_sig,
+            "latest_meta": latest_meta,
+        }
+
+    # [경로 2] DB가 이미 최신본이거나 비어 있는 경우 → 연혁 목록에서 직전 차수(구법) 원문 조회
+    if progress_callback:
+        progress_callback(f"🕰️ '{title}' 직전 연혁(구법) 차수 조회 중...")
+
+    prev_meta = _fetch_previous_law_history_meta(
+        title=title,
+        api_target=api_target,
+        oc_code=oc_code,
+        current_mst_id=latest_meta["mst_id"],
+        current_eff_date=latest_meta["effective_date"],
+        stored_law_id=latest_meta["law_id"] or stored_law_id,
+    )
+    if not prev_meta:
+        return {"status": "no_old_source", "message": NO_OLD_SOURCE_NOTICE}
+
+    if progress_callback:
+        progress_callback(f"📥 직전 연혁(시행 {prev_meta['effective_date']}) 원문 수집 중...")
+    try:
+        old_full = _fetch_full_text_for_law_meta(prev_meta)
+    except Exception:
+        return {"status": "no_old_source", "message": NO_OLD_SOURCE_NOTICE}
+
+    if not old_full.strip():
+        return {"status": "no_old_source", "message": NO_OLD_SOURCE_NOTICE}
+
+    if stored_full:
+        new_full = stored_full
+    else:
+        if progress_callback:
+            progress_callback(f"📥 '{title}' 최신 현행 원문(신법) 수집 중...")
+        new_full = _fetch_full_text_for_law_meta(latest_meta)
+
+    old_label = f"직전 연혁본 (시행 {prev_meta['effective_date']}, {prev_meta['promulgation_info']})"
+    new_label = f"최신 현행본 (시행 {latest_meta['effective_date']}, {latest_meta['promulgation_info']})"
+    comp_sig = f"hist_{prev_meta['effective_date']}_{prev_meta['mst_id']}__VS__cur_{latest_meta['effective_date']}_{latest_meta['mst_id']}"
+    return {
+        "status": "ok",
+        "old_text": old_full,
+        "new_text": new_full,
+        "old_label": old_label,
+        "new_label": new_label,
+        "comparison_sig": comp_sig,
+        "latest_meta": latest_meta,
+    }
+
+
+def _extract_amendment_reason_snippet(full_text: str) -> str:
+    """신법 원문에 '## 개정이유' 섹션이 포함되어 있으면 발췌해 반환합니다."""
+    if not full_text:
+        return ""
+    m = re.search(r"(?ms)^##\s*개정이유\s*\n(.*?)(?=^##\s+|\Z)", full_text)
+    if not m:
+        return ""
+    return re.sub(r"\s+", " ", m.group(1)).strip()[:1200]
+
+
+def _extract_comparable_units(full_text: str) -> List[Tuple[str, str, str]]:
+    """
+    법령·행정규칙 원문에서 조문(제N조, 제N조의M) 및 별표·서식([별표 N], [서식 N]) 단위를
+    순서대로 추출해 [(unit_key, display_no, clean_body), ...] 목록을 반환합니다.
+    """
+    if not full_text:
+        return []
+
+    raw_sections = _split_regulation_sections(full_text)
+    units: List[Tuple[str, str, str]] = []
+    seen_counts: Dict[str, int] = {}
+
+    for lbl, chunk in raw_sections:
+        lines = [ln for ln in chunk.splitlines() if ln.strip()]
+        if not lines:
+            continue
+        first_raw = lines[0].lstrip("#").strip()
+
+        # 상단 문서 헤더/메타정보/개정이유/구간 제목(## 전체 조문 원문 등)은 조문 대비에서 제외
+        if lines[0].strip().startswith("# ") or first_raw in (
+            "개정이유",
+            "전체 조문 원문",
+            "행정규칙·고시 전체 본문",
+        ) or first_raw.startswith("별표·서식 목록 및 내용"):
+            continue
+
+        # 본문에서 헤더 첫 줄과 파일 다운로드 링크 줄 제외
+        body_lines = lines[1:] if lines[0].strip().startswith("###") else lines
+        cleaned_lines = [
+            ln for ln in body_lines
+            if not ln.strip().startswith("- 파일 바로가기:")
+        ]
+        body_text = "\n".join(cleaned_lines).strip()
+        if not body_text:
+            continue
+
+        # 조문번호 또는 별표·서식 키 정규화
+        m_art = re.match(r"^(제\s*\d+\s*조(?:\s*의\s*\d+)?)", first_raw)
+        m_annex = re.match(r"^\[?\s*(별표|서식)\s*(\d+(?:\s*의\s*\d+)?)\s*\]?", first_raw)
+
+        if m_art:
+            base_key = re.sub(r"\s+", "", m_art.group(1))
+            display_no = first_raw[:54]
+        elif m_annex:
+            base_key = f"{m_annex.group(1)} {re.sub(r'\s+', '', m_annex.group(2))}"
+            display_no = first_raw[:54]
+        else:
+            # 행정규칙 등 일반 섹션
+            base_key = re.sub(r"\s+", " ", first_raw)[:40]
+            display_no = first_raw[:54]
+
+        # 동일 키가 중복 등장할 경우 번호 꼬리표를 붙여 덮어쓰기 방지
+        cnt = seen_counts.get(base_key, 0) + 1
+        seen_counts[base_key] = cnt
+        unit_key = base_key if cnt == 1 else f"{base_key}#{cnt}"
+        units.append((unit_key, display_no, body_text))
+
+    return units
+
+
+def _normalize_clause_for_diff(text_val: str) -> str:
+    """공백·줄바꿈·마크다운 기호 차이로 인한 오탐을 줄이기 위한 비교용 정규화 텍스트를 만듭니다."""
+    s = re.sub(r"[`*]+", "", text_val or "")
+    s = re.sub(r"\s+", " ", s).strip()
+    return s
+
+
+def build_old_new_comparison_rows(old_text: str, new_text: str) -> List[Dict[str, str]]:
+    """
+    구법 원문과 신법 원문을 조문(제N조, 별표·서식 등) 단위로 매칭해
+    [{조문번호, 변경구분, 구법, 신법}, ...] 형태의 신·구법 대비표 데이터를 생성합니다.
+    """
+    old_units = _extract_comparable_units(old_text)
+    new_units = _extract_comparable_units(new_text)
+
+    old_map: Dict[str, Tuple[str, str]] = {k: (disp, body) for k, disp, body in old_units}
+    new_map: Dict[str, Tuple[str, str]] = {k: (disp, body) for k, disp, body in new_units}
+    old_order = [k for k, _, _ in old_units]
+    new_order = [k for k, _, _ in new_units]
+
+    # 신법 순서를 기본 골격으로 삼고, 삭제된 구법 조문은 원래 상대 위치에 삽입
+    ordered_keys: List[str] = []
+    added = set()
+    new_idx_map = {k: idx for idx, k in enumerate(new_order)}
+    deleted_after: Dict[int, List[str]] = {}
+    last_matched_new_idx = -1
+
+    for k in old_order:
+        if k in new_idx_map:
+            last_matched_new_idx = new_idx_map[k]
+        else:
+            deleted_after.setdefault(last_matched_new_idx, []).append(k)
+
+    # 맨 앞(-1)에 있던 삭제 조문 추가
+    for dk in deleted_after.get(-1, []):
+        if dk not in added:
+            ordered_keys.append(dk)
+            added.add(dk)
+
+    for idx, nk in enumerate(new_order):
+        if nk not in added:
+            ordered_keys.append(nk)
+            added.add(nk)
+        for dk in deleted_after.get(idx, []):
+            if dk not in added:
+                ordered_keys.append(dk)
+                added.add(dk)
+
+    rows: List[Dict[str, str]] = []
+    for key in ordered_keys:
+        in_old = key in old_map
+        in_new = key in new_map
+
+        if in_old and in_new:
+            old_disp, old_body = old_map[key]
+            new_disp, new_body = new_map[key]
+            change_type = (
+                "현행유지"
+                if _normalize_clause_for_diff(old_body) == _normalize_clause_for_diff(new_body)
+                else "개정"
+            )
+            rows.append(
+                {
+                    "조문번호": new_disp or old_disp or key,
+                    "변경구분": change_type,
+                    "구법": old_body,
+                    "신법": new_body,
+                }
+            )
+        elif in_new:
+            new_disp, new_body = new_map[key]
+            rows.append(
+                {
+                    "조문번호": new_disp or key,
+                    "변경구분": "신설",
+                    "구법": "(신설 조문 — 구법 없음)",
+                    "신법": new_body,
+                }
+            )
+        else:
+            old_disp, old_body = old_map[key]
+            rows.append(
+                {
+                    "조문번호": old_disp or key,
+                    "변경구분": "삭제",
+                    "구법": old_body,
+                    "신법": "(삭제됨)",
+                }
+            )
+
+    return rows
+
+
+def generate_amendment_analysis_with_gemini(
+    title: str,
+    old_label: str,
+    new_label: str,
+    comparison_rows: List[Dict[str, str]],
+    model_name: str,
+    reason_snippet: str = "",
+    max_retries: int = 4,
+    base_delay: float = 2.5,
+) -> str:
+    """
+    신·구법 대비표(변경된 조문·별표)와 신법 개정이유 원문만 근거로
+    Gemini API를 호출해 구조화된 개정내용 분석을 생성합니다. (429/503 자동 재시도 포함)
+    """
+    changed_rows = [r for r in comparison_rows if r.get("변경구분") in ("개정", "신설", "삭제")]
+    if not changed_rows:
+        return (
+            "### 1. 핵심 변경 요약\n"
+            "- 조문 및 텍스트형 별표 기준에서 구법과 신법 사이의 텍스트 변경사항이 확인되지 않았습니다.\n"
+            "- 이미지형 별표·서식 파일 변경 또는 메타데이터(시행예정/공포번호) 갱신일 수 있으므로 "
+            "원문 보관함이나 국가법령정보센터 원문 링크에서 별표 PDF를 직접 확인해 주세요.\n\n"
+            "### 2. 적용 대상·기준·기한 등 주요 변화\n"
+            "- 제공된 신·구법 대비표에서 텍스트 변경사항 미확인\n\n"
+            "### 3. 현장 확인 포인트\n"
+            "- 별표·서식 첨부 파일(PDF/HWP) 개정 여부 확인"
+        )
+
+    api_key = get_secret("GEMINI_API_KEY")
+    genai.configure(api_key=api_key)
+
+    model = genai.GenerativeModel(
+        model_name=model_name,
+        system_instruction=AMENDMENT_ANALYSIS_SYSTEM_INSTRUCTION,
+        generation_config={"temperature": 0.0, "top_p": 0.85},
+    )
+
+    # 토큰 효율과 정확도를 위해 변경된 조문·별표만 최대 35건(조문당 구/신 각 900자 이내) 주입
+    diff_blocks: List[str] = []
+    for idx, row in enumerate(changed_rows[:35], start=1):
+        art_no = row.get("조문번호", "-")
+        chg_type = row.get("변경구분", "-")
+        old_b = (row.get("구법") or "")[:900]
+        new_b = (row.get("신법") or "")[:900]
+        diff_blocks.append(
+            f"[{idx}] {art_no} | 변경구분: {chg_type}\n"
+            f"- 구법(이전): {old_b}\n"
+            f"- 신법(개정): {new_b}"
+        )
+    omitted_note = (
+        f"\n※ 참고: 전체 변경 항목 {len(changed_rows)}건 중 상위 35건을 발췌해 전달했습니다."
+        if len(changed_rows) > 35
+        else ""
+    )
+
+    reason_block = f"\n[신법 원문 개정이유]\n{reason_snippet}\n" if reason_snippet else ""
+
+    user_prompt = (
+        f"법령·규정명: {title}\n"
+        f"- 구법 기준: {old_label}\n"
+        f"- 신법 기준: {new_label}\n"
+        f"- 변경 통계: 전체 {len(comparison_rows)}개 조문/별표 중 변경 {len(changed_rows)}건 "
+        f"(개정 {sum(1 for r in changed_rows if r['변경구분'] == '개정')}건, "
+        f"신설 {sum(1 for r in changed_rows if r['변경구분'] == '신설')}건, "
+        f"삭제 {sum(1 for r in changed_rows if r['변경구분'] == '삭제')}건)\n"
+        f"{reason_block}\n"
+        f"[신·구법 대비표 원문]\n"
+        + "\n\n".join(diff_blocks)
+        + omitted_note
+        + "\n\n※ 필수 준수: 제공된 신·구법 원문 및 대비표에 명시된 내용만 근거로 작성하고, "
+        "원문에 없는 조문·수치·해석은 절대 추측하거나 추가하지 말 것."
+    )
+
+    status_box = st.empty()
+    last_err: Optional[Exception] = None
+
+    for attempt in range(max_retries + 1):
+        try:
+            if attempt == 0:
+                status_box.info("🤖 신·구법 대비표를 바탕으로 Gemini 개정내용 분석을 생성 중입니다...")
+            else:
+                status_box.info(f"🔄 AI 서버 재연결 시도 중... ({attempt}/{max_retries}회차)")
+
+            response = model.generate_content(user_prompt)
+            out_text = getattr(response, "text", None)
+            if not out_text or not out_text.strip():
+                raise ValueError("Gemini API가 빈 응답을 반환했습니다.")
+            status_box.empty()
+            return out_text.strip()
+        except Exception as err:
+            last_err = err
+            retryable, reason = is_retryable_gemini_error(err)
+            if retryable and attempt < max_retries:
+                wait_sec = base_delay * (2 ** attempt) + random.uniform(0.5, 1.5)
+                status_box.warning(
+                    f"⚠️ {reason} 발생! 약 {wait_sec:.1f}초 후 자동 재시도합니다... ({attempt + 1}/{max_retries})"
+                )
+                time.sleep(wait_sec)
+                continue
+            status_box.empty()
+            if not retryable:
+                raise RuntimeError(f"Gemini 개정내용 분석 오류(재시도 불가): {reason}") from err
+            break
+
+    raise RuntimeError(
+        f"AI 서버 혼잡(429/503 등)으로 총 {max_retries + 1}회 시도했으나 실패했습니다. (마지막 오류: {last_err})"
+    ) from last_err
+
+
+def _render_old_new_comparison_table_html(
+    rows: List[Dict[str, str]],
+    keyword: str = "",
+) -> str:
+    """
+    신·구법 대비표(조문번호 | 변경구분 | 구법(이전) | 신법(개정))를
+    스마트폰 화면에서도 가로로 과도하게 삐져나가지 않는 반응형 HTML 표로 렌더링합니다.
+    """
+    if not rows:
+        return '<div class="amend-empty-box">조건에 해당하는 조문·별표가 없습니다.</div>'
+
+    badge_cls_map = {
+        "개정": "diff-badge-rev",
+        "신설": "diff-badge-add",
+        "삭제": "diff-badge-del",
+        "현행유지": "diff-badge-same",
+    }
+
+    tr_parts: List[str] = []
+    for row in rows:
+        art_html, _ = _escape_and_highlight_plain(str(row.get("조문번호") or "-"), keyword)
+        chg = str(row.get("변경구분") or "개정")
+        b_cls = badge_cls_map.get(chg, "diff-badge-rev")
+
+        old_raw = str(row.get("구법") or "-")
+        new_raw = str(row.get("신법") or "-")
+        # 모바일에서 한 행이 너무 길어지지 않도록 표 셀 내부를 독립 스크롤로 제한
+        old_html, _ = _escape_and_highlight_plain(old_raw, keyword)
+        new_html, _ = _escape_and_highlight_plain(new_raw, keyword)
+        old_html = old_html.replace("\n", "<br/>")
+        new_html = new_html.replace("\n", "<br/>")
+
+        tr_parts.append(
+            "<tr>"
+            f'<td class="amend-col-no">{art_html}</td>'
+            f'<td class="amend-col-type"><span class="diff-badge {b_cls}">{html.escape(chg)}</span></td>'
+            f'<td class="amend-col-text"><div class="amend-cell-scroll">{old_html}</div></td>'
+            f'<td class="amend-col-text"><div class="amend-cell-scroll">{new_html}</div></td>'
+            "</tr>"
+        )
+
+    return (
+        '<div class="amend-table-wrap">'
+        '<table class="amend-table">'
+        "<thead><tr>"
+        "<th>조문번호</th>"
+        "<th>변경구분</th>"
+        "<th>구법(이전)</th>"
+        "<th>신법(개정)</th>"
+        "</tr></thead>"
+        f"<tbody>{''.join(tr_parts)}</tbody>"
+        "</table>"
+        "</div>"
+    )
+
+
 ASCII_BOX_CHARS_RE = re.compile(r"[┌┐└┘├┤┬┴┼─│┏┓┗┛┣┫┳┻╋━┃═║╔╗╚╝╠╣╦╩╬]")
 PURE_BORDER_LINE_RE = re.compile(r"^[\s┌┐└┘├┤┬┴┼─┏┓┗┛┣┫┳┻╋━═╔╗╚╝╠╣╦╩╬\-\+_=]+$")
 
@@ -5263,31 +6093,205 @@ def render_main_app() -> None:
                     },
                 )
 
-                # 하단 상세 열람 및 최신 DB 갱신 영역
+                # 하단 신규 섹션: 개정내용 분석 및 신·구법 대비표 (전체 원문 열람·관리는 '저장된 원문 보관함' 탭 이용)
                 st.divider()
-                st.markdown("##### 📖 선택 항목 상세 원문 열람 · 갱신")
+                st.markdown("##### ⚖️ 개정내용 분석 및 신·구법 대비표")
+                st.caption(
+                    "법령·고시를 선택해 기존 저장본(또는 직전 연혁본)과 최신 원문을 조문·별표 단위로 대조합니다. "
+                    "(전체 원문 열람·메모·갱신은 **📚 저장된 원문 보관함** 탭에서 이용하세요.)"
+                )
+
+                changed_in_filtered = [r for r in filtered_rows if bool(r.get("update_needed"))]
+                only_flagged_for_select = False
+                if changed_in_filtered:
+                    only_flagged_for_select = st.checkbox(
+                        f"⚠️ 개정 감지(DB 업데이트 필요) 항목만 선택 목록에 표시 ({len(changed_in_filtered)}건)",
+                        value=False,
+                        key="amend_only_flagged_selector",
+                    )
+
+                selectable_rows = changed_in_filtered if only_flagged_for_select else filtered_rows
                 row_choice_labels = []
-                for idx_r, r in enumerate(filtered_rows, start=1):
+                for idx_r, r in enumerate(selectable_rows, start=1):
                     grp = classify_regulation_group(r)
-                    warn_prefix = "⚠️ [업데이트 필요] " if bool(r.get("update_needed")) else ""
+                    warn_prefix = "⚠️ [개정 감지] " if bool(r.get("update_needed")) else ""
                     row_choice_labels.append(f"[{idx_r}] {warn_prefix}{r.get('title', '')} ({grp})")
 
                 selected_label = st.selectbox(
-                    "원문을 열람할 법령·지침 선택",
+                    "개정내용 분석 및 신·구법 대비할 법령·규정 선택",
                     options=row_choice_labels,
                     index=0,
-                    key="status_detail_selector",
+                    key="status_amendment_selector",
                 )
                 sel_idx = row_choice_labels.index(selected_label)
-                selected_reg = filtered_rows[sel_idx]
+                selected_reg = selectable_rows[sel_idx]
+                sel_reg_id = int(selected_reg["id"])
+                sel_doc_key = str(selected_reg.get("doc_key") or "").strip()
+                sel_title = str(selected_reg.get("title") or "").strip()
+                sel_eff, sel_prom = extract_reg_dates(selected_reg)
+                sel_is_upd = bool(selected_reg.get("update_needed"))
+                sel_notice = str(selected_reg.get("latest_notice") or "").strip()
 
                 with st.container(border=True):
-                    _render_saved_regulation_detail(
-                        reg=selected_reg,
-                        key_prefix="status_view",
-                        initial_kw=status_kw,
-                        show_delete=False,
-                    )
+                    badge_html = ' <span class="update-badge-inline">⚠️ 개정 감지</span>' if sel_is_upd else ""
+                    st.markdown(f'<div class="reg-h2">{html.escape(sel_title)}{badge_html}</div>', unsafe_allow_html=True)
+                    st.caption(f"현재 DB 저장 기준 · 시행일: {sel_eff} | 공포일: {sel_prom}")
+                    if sel_is_upd and sel_notice:
+                        st.warning(f"⚠️ {sel_notice}")
+
+                    cached_amend = fetch_cached_amendment_analysis(sel_doc_key)
+
+                    if cached_amend:
+                        cached_time_str = _format_checked_timestamp(cached_amend.get("updated_at"))
+                        cached_model_str = str(cached_amend.get("model_name") or "-")
+                        col_info, col_re = st.columns([2.2, 1.3])
+                        with col_info:
+                            st.caption(
+                                f"💾 DB 캐시 로드됨 (분석 시각: {cached_time_str} · 모델: {cached_model_str} · AI 중복 호출 없음)"
+                            )
+                        with col_re:
+                            run_amend_btn = st.button(
+                                "🔄 최신 기준 재분석",
+                                key=f"amend_rerun_btn_{sel_reg_id}",
+                                use_container_width=True,
+                            )
+                    else:
+                        run_amend_btn = st.button(
+                            "⚖️ 신·구법 대비표 생성 및 AI 개정내용 분석",
+                            key=f"amend_run_btn_{sel_reg_id}",
+                            type="primary",
+                            use_container_width=True,
+                        )
+
+                    if run_amend_btn:
+                        amend_prog = st.empty()
+                        try:
+                            src_res = fetch_old_and_new_regulation_texts(
+                                selected_reg,
+                                progress_callback=lambda msg: amend_prog.info(msg),
+                            )
+                            amend_prog.empty()
+
+                            if src_res["status"] == "no_old_source":
+                                st.info(src_res["message"])
+                            elif src_res["status"] == "error":
+                                st.error(f"❌ {src_res['message']}")
+                            else:
+                                with st.spinner("조문·별표 단위 신·구법 대비표를 생성 중입니다..."):
+                                    comp_rows = build_old_new_comparison_rows(
+                                        src_res["old_text"],
+                                        src_res["new_text"],
+                                    )
+                                    reason_snip = _extract_amendment_reason_snippet(src_res["new_text"])
+
+                                analysis_md = generate_amendment_analysis_with_gemini(
+                                    title=sel_title,
+                                    old_label=src_res["old_label"],
+                                    new_label=src_res["new_label"],
+                                    comparison_rows=comp_rows,
+                                    model_name=selected_model,
+                                    reason_snippet=reason_snip,
+                                )
+                                upsert_amendment_analysis(
+                                    doc_key=sel_doc_key,
+                                    title=sel_title,
+                                    comparison_sig=src_res["comparison_sig"],
+                                    old_version_label=src_res["old_label"],
+                                    new_version_label=src_res["new_label"],
+                                    comparison_rows=comp_rows,
+                                    analysis_markdown=analysis_md,
+                                    model_name=selected_model,
+                                )
+                                st.session_state["revision_action_flash"] = (
+                                    "success",
+                                    f"✅ '{sel_title}' 신·구법 대비표 및 개정내용 분석을 생성해 Neon DB에 캐시했습니다.",
+                                )
+                                st.rerun()
+                        except Exception as amend_err:
+                            amend_prog.empty()
+                            st.error(f"❌ 개정내용 분석 생성 중 오류: {mask_sensitive_text(amend_err)}")
+
+                    if cached_amend:
+                        comp_rows_cached: List[Dict[str, str]] = cached_amend.get("comparison_rows") or []
+                        cnt_rev = sum(1 for r in comp_rows_cached if r.get("변경구분") == "개정")
+                        cnt_add = sum(1 for r in comp_rows_cached if r.get("변경구분") == "신설")
+                        cnt_del = sum(1 for r in comp_rows_cached if r.get("변경구분") == "삭제")
+                        cnt_same = sum(1 for r in comp_rows_cached if r.get("변경구분") == "현행유지")
+
+                        st.markdown(
+                            f"""
+                            <div class="amend-meta-box">
+                                <div><strong>구법(이전):</strong> {html.escape(str(cached_amend.get('old_version_label') or '-'))}</div>
+                                <div><strong>신법(개정):</strong> {html.escape(str(cached_amend.get('new_version_label') or '-'))}</div>
+                                <div class="amend-stat-bar">
+                                    <span class="diff-badge diff-badge-rev">개정 {cnt_rev}건</span>
+                                    <span class="diff-badge diff-badge-add">신설 {cnt_add}건</span>
+                                    <span class="diff-badge diff-badge-del">삭제 {cnt_del}건</span>
+                                    <span class="diff-badge diff-badge-same">현행유지 {cnt_same}건</span>
+                                </div>
+                            </div>
+                            """,
+                            unsafe_allow_html=True,
+                        )
+
+                        # 1) Gemini 개정내용 분석 (근거 제한)
+                        st.markdown("##### 📌 개정내용 분석 (원문·대비표 근거 기반)")
+                        with st.container(border=True):
+                            st.markdown(cached_amend.get("analysis_markdown") or "(분석 내용 없음)")
+
+                        # 2) 신·구법 대비표 (변경된 조문만 보기 토글 + 키워드 필터)
+                        st.markdown("##### 📊 조문·별표별 신·구법 대비표")
+                        col_tg, col_akw = st.columns([1.3, 1.9])
+                        with col_tg:
+                            only_changed_articles = st.toggle(
+                                "변경된 조문만 보기",
+                                value=True,
+                                key=f"amend_only_changed_{sel_reg_id}",
+                            )
+                        with col_akw:
+                            amend_kw = st.text_input(
+                                "대비표 키워드 필터",
+                                key=f"amend_kw_filter_{sel_reg_id}",
+                                placeholder="조문번호·키워드 검색 (예: 제43조, 규정량, 기한)",
+                                label_visibility="collapsed",
+                            )
+
+                        display_comp_rows = comp_rows_cached
+                        if only_changed_articles:
+                            display_comp_rows = [
+                                r for r in display_comp_rows
+                                if r.get("변경구분") in ("개정", "신설", "삭제")
+                            ]
+                        if amend_kw.strip():
+                            akw_low = amend_kw.strip().lower()
+                            display_comp_rows = [
+                                r for r in display_comp_rows
+                                if akw_low in " ".join(
+                                    [
+                                        str(r.get("조문번호") or ""),
+                                        str(r.get("변경구분") or ""),
+                                        str(r.get("구법") or ""),
+                                        str(r.get("신법") or ""),
+                                    ]
+                                ).lower()
+                            ]
+
+                        st.caption(
+                            f"표시 중인 조문·별표: {len(display_comp_rows)}건 "
+                            f"(전체 {len(comp_rows_cached)}건 중)"
+                        )
+                        st.markdown(
+                            _render_old_new_comparison_table_html(display_comp_rows, keyword=amend_kw),
+                            unsafe_allow_html=True,
+                        )
+                    else:
+                        if _infer_law_api_meta_from_saved_row(selected_reg)[0] is None:
+                            st.info(NO_OLD_SOURCE_NOTICE)
+                        else:
+                            st.caption(
+                                "위 버튼을 누르면 국가법령정보센터 최신·연혁 원문과 비교해 신·구법 대비표 및 "
+                                "AI 개정내용 분석을 생성하고 Neon DB에 캐시 저장합니다."
+                            )
         except Exception as status_err:
             st.error(
                 f"❌ 관련법령 개정현황 조회 실패: {mask_sensitive_text(status_err)}\n\n"
