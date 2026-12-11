@@ -4510,15 +4510,397 @@ NO_PREVIOUS_DB_NOTICE = (
 )
 
 
+def _extract_mst_and_id_from_html_node(node: Any) -> Tuple[str, str, str]:
+    """
+    HTML 요소(<tr>, <li>, <a> 등)의 href, onclick, data-* 속성, hidden input 등에서
+    법령일련번호(MST), 법령ID(law_id), 상세링크(href)를 추출합니다.
+    """
+    raw_html = str(node or "")
+    mst_id = ""
+    law_id = ""
+    href_link = ""
+
+    # 1) 태그 속성(href, onclick, data-*) 우선 검사
+    try:
+        tags = [node] + list(node.find_all(["a", "tr", "td", "input", "button", "span"]))
+    except Exception:
+        tags = []
+
+    for tag in tags:
+        attrs = getattr(tag, "attrs", None) or {}
+        for attr_k, attr_v in attrs.items():
+            k_low = str(attr_k).lower()
+            v_str = " ".join(attr_v) if isinstance(attr_v, list) else str(attr_v or "")
+            if not v_str:
+                continue
+
+            if k_low == "href" and not href_link:
+                v_strip = v_str.strip()
+                if v_strip and not v_strip.startswith("#") and not v_strip.lower().startswith("javascript:"):
+                    href_link = v_strip
+
+            if not mst_id:
+                if k_low in ("data-mst", "data-seq", "data-lsiseq", "data-lawseq"):
+                    m_d = re.search(r"(\d{4,10})", v_str)
+                    if m_d:
+                        mst_id = m_d.group(1)
+                if not mst_id:
+                    m_q = re.search(r"(?i)(?:MST|lsiSeq|lsi_seq|mstSeq)\s*=\s*['\"]?(\d{4,10})", v_str)
+                    if m_q:
+                        mst_id = m_q.group(1)
+                if not mst_id:
+                    m_js = re.search(
+                        r"(?i)(?:lsInfoP|lsHstInfoP|lsHstInfo|openLaw|lawView|viewLaw|goDetail|fn_view|lsView)\s*\(\s*['\"]?(\d{4,10})['\"]?",
+                        v_str,
+                    )
+                    if m_js:
+                        mst_id = m_js.group(1)
+
+            if not law_id:
+                m_lid = re.search(r"(?i)(?:[?&](?:ID|lsId|ls_id|lawId)=|data-lawid=['\"]?)(\d{4,10})", v_str)
+                if m_lid:
+                    law_id = m_lid.group(1)
+
+    # 2) 원문 HTML 문자열 전체에서 최종 보완 정규식 검색
+    if not mst_id:
+        m_raw = re.search(r"(?i)(?:MST|lsiSeq|lsi_seq|mstSeq)\s*=\s*['\"]?(\d{4,10})", raw_html)
+        if not m_raw:
+            m_raw = re.search(
+                r"(?i)(?:lsInfoP|lsHstInfoP|lsHstInfo|openLaw|lawView|viewLaw|goDetail|fn_view|lsView)\s*\(\s*['\"]?(\d{4,10})['\"]?",
+                raw_html,
+            )
+        if m_raw:
+            mst_id = m_raw.group(1)
+
+    if not law_id:
+        m_rlid = re.search(r"(?i)[?&](?:ID|lsId|ls_id|lawId)=(\d{4,10})", raw_html)
+        if m_rlid:
+            law_id = m_rlid.group(1)
+
+    return mst_id, law_id, href_link
+
+
+def _normalize_html_date_token(raw_val: str) -> str:
+    """'2024.07.01', '2024-07-01', '20240701' 등을 YYYYMMDD 숫자 문자열로 정규화합니다."""
+    m = re.search(r"(19\d{2}|20\d{2})\s*[.\-/]?\s*(\d{1,2})\s*[.\-/]?\s*(\d{1,2})", str(raw_val or ""))
+    if not m:
+        return ""
+    return f"{m.group(1)}{int(m.group(2)):02d}{int(m.group(3)):02d}"
+
+
+def _parse_ls_history_html(raw_html: str) -> Tuple[List[Dict[str, Any]], Optional[str]]:
+    """
+    국가법령정보센터 `lawSearch.do?target=lsHistory&type=HTML` 응답 HTML에서
+    연혁 목록(순번, 법령명, 소관부처, 제개정구분, 법령종류, 공포번호, 공포일자, 시행일자, MST)을 추출합니다.
+    """
+    if not raw_html or not raw_html.strip():
+        return [], "연혁 HTML 응답 본문이 비어 있습니다."
+
+    soup = BeautifulSoup(raw_html, "html.parser")
+    results: List[Dict[str, Any]] = []
+    seen_sigs = set()
+
+    header_aliases = {
+        "seq": ("순번", "번호", "no"),
+        "title": ("법령명", "법령한글명", "제목", "행정규칙명"),
+        "ministry": ("소관부처", "부처", "소관"),
+        "rev_type": ("제개정구분", "제·개정구분", "개정구분", "제개정"),
+        "kind": ("법령종류", "법령구분", "종류", "구분"),
+        "prom_no": ("공포번호", "발령번호"),
+        "prom_date": ("공포일자", "공포일", "발령일자", "발령일"),
+        "eff_date": ("시행일자", "시행일"),
+        "status": ("현행연혁", "현행여부", "상태", "연혁구분"),
+    }
+
+    # [1단계] HTML 테이블(<table> -> <tr>) 파싱
+    for table in soup.find_all("table"):
+        col_map: Dict[str, int] = {}
+        rows = table.find_all("tr")
+        for tr in rows:
+            ths = tr.find_all("th")
+            tds = tr.find_all("td")
+
+            # 헤더 행 감지 (<th>로 구성된 행)
+            if ths and not tds:
+                for idx_h, th in enumerate(ths):
+                    h_txt = re.sub(r"\s+", "", th.get_text(" ", strip=True)).lower()
+                    for field_key, aliases in header_aliases.items():
+                        if field_key not in col_map and any(al in h_txt for al in aliases):
+                            col_map[field_key] = idx_h
+                continue
+
+            if not tds:
+                continue
+
+            cell_texts = [re.sub(r"\s+", " ", td.get_text(" ", strip=True)).strip() for td in tds]
+            # 빈 행 또는 "검색 결과가 없습니다" 안내 행 제외
+            joined_row_txt = " ".join(cell_texts)
+            if not joined_row_txt or any(
+                empty_kw in joined_row_txt for empty_kw in ("검색결과가 없습니다", "검색 결과가 없습니다", "조회된 데이터가 없습니다", "내역이 없습니다")
+            ):
+                continue
+
+            # 첫 번째 td 행이 사실상 헤더 행(법령명/공포일자/시행일자)인 경우 매핑만 수행
+            if not col_map and sum(1 for c in cell_texts if any(h in c for h in ("법령명", "공포일자", "시행일자", "공포번호"))) >= 2:
+                for idx_h, c_txt in enumerate(cell_texts):
+                    h_norm = re.sub(r"\s+", "", c_txt).lower()
+                    for field_key, aliases in header_aliases.items():
+                        if field_key not in col_map and any(al in h_norm for al in aliases):
+                            col_map[field_key] = idx_h
+                continue
+
+            def _cell(field_key: str) -> str:
+                pos = col_map.get(field_key)
+                if pos is not None and 0 <= pos < len(cell_texts):
+                    return cell_texts[pos]
+                return ""
+
+            mst_id, law_id, href_link = _extract_mst_and_id_from_html_node(tr)
+
+            seq_no = _cell("seq")
+            title = _cell("title")
+            ministry = _cell("ministry")
+            rev_type = _cell("rev_type")
+            kind = _cell("kind")
+            prom_no_raw = _cell("prom_no")
+            prom_date_raw = _cell("prom_date")
+            eff_date_raw = _cell("eff_date")
+            status_raw = _cell("status")
+
+            # col_map이 없거나 일부 컬럼이 비어 있을 때 링크/패턴 기반 보조 추론
+            if not title:
+                for td in tds:
+                    a_tag = td.find("a")
+                    if a_tag and a_tag.get_text(strip=True):
+                        cand_t = re.sub(r"\s+", " ", a_tag.get_text(" ", strip=True)).strip()
+                        if len(cand_t) >= 2 and not cand_t.isdigit():
+                            title = cand_t
+                            break
+            if not title and len(cell_texts) >= 2:
+                # 순번 다음 셀이 법령명인 표준 구조 폴백
+                cand_t = cell_texts[1] if cell_texts[0].isdigit() else cell_texts[0]
+                if len(cand_t) >= 2 and not re.match(r"^\d{4}[.\-/]\d{2}[.\-/]\d{2}$", cand_t):
+                    title = cand_t
+
+            if not title:
+                continue
+
+            # 날짜/번호 보조 추론 (헤더가 없었던 테이블 대비)
+            if not prom_date_raw or not eff_date_raw:
+                found_dates = [_normalize_html_date_token(c) for c in cell_texts if _normalize_html_date_token(c)]
+                if len(found_dates) >= 2:
+                    if not prom_date_raw:
+                        prom_date_raw = found_dates[0]
+                    if not eff_date_raw:
+                        eff_date_raw = found_dates[1]
+                elif len(found_dates) == 1 and not eff_date_raw:
+                    eff_date_raw = found_dates[0]
+
+            if not prom_no_raw:
+                for c in cell_texts:
+                    m_no = re.search(r"제\s*(\d+)\s*호", c)
+                    if m_no:
+                        prom_no_raw = m_no.group(1)
+                        break
+
+            if not kind:
+                for c in cell_texts:
+                    if any(k in c for k in ("법률", "대통령령", "총리령", "부령", "고시", "훈령", "예규")):
+                        kind = c
+                        break
+
+            if not rev_type:
+                for c in cell_texts:
+                    if any(k in c for k in ("일부개정", "전부개정", "타법개정", "제정", "폐지")):
+                        rev_type = c
+                        break
+
+            prom_no_clean = re.sub(r"[^0-9]", "", prom_no_raw) if prom_no_raw else ""
+            prom_date_norm = _normalize_html_date_token(prom_date_raw)
+            eff_date_norm = _normalize_html_date_token(eff_date_raw)
+
+            # 제목 내부에 붙어 있는 '[시행 2024.07.01.] [법률 제...]' 꼬리표가 있으면 본문 정보 보완 후 제목 정리
+            if not eff_date_norm:
+                m_teff = re.search(r"시행\s*(19\d{2}|20\d{2})[.\-/](\d{1,2})[.\-/](\d{1,2})", title)
+                if m_teff:
+                    eff_date_norm = f"{m_teff.group(1)}{int(m_teff.group(2)):02d}{int(m_teff.group(3)):02d}"
+            if not prom_no_clean:
+                m_tno = re.search(r"제\s*(\d+)\s*호", title)
+                if m_tno:
+                    prom_no_clean = m_tno.group(1)
+
+            status_code = status_raw or ("현행" if "[현행]" in joined_row_txt else ("시행예정" if "시행예정" in joined_row_txt else "연혁"))
+
+            # 최소한 날짜/공포번호/MST 중 하나가 있어야 유효한 연혁 행으로 인정 (내비게이션/배너 테이블 배제)
+            if not (mst_id or eff_date_norm or prom_date_norm or prom_no_clean):
+                continue
+
+            sig = (mst_id or "", re.sub(r"\s+", "", title), eff_date_norm, prom_date_norm, prom_no_clean)
+            if sig in seen_sigs:
+                continue
+            seen_sigs.add(sig)
+
+            results.append(
+                {
+                    "순번": seq_no or str(len(results) + 1),
+                    "법령명한글": title,
+                    "법령일련번호": mst_id,
+                    "법령ID": law_id,
+                    "소관부처명": ministry,
+                    "제개정구분명": rev_type or "연혁",
+                    "법령구분명": kind or "법령",
+                    "공포번호": prom_no_clean,
+                    "공포일자": prom_date_norm,
+                    "시행일자": eff_date_norm,
+                    "현행연혁코드": status_code,
+                    "법령상세링크": href_link,
+                }
+            )
+
+    # [2단계] 테이블에서 못 찾았을 경우: <li>/<div> 연혁 목록 블록의 <a> 링크 보조 파싱
+    if not results:
+        for block in soup.find_all(["li", "div"]):
+            a_tag = block.find("a")
+            if not a_tag:
+                continue
+            mst_id, law_id, href_link = _extract_mst_and_id_from_html_node(block)
+            if not mst_id:
+                continue
+            title = re.sub(r"\s+", " ", a_tag.get_text(" ", strip=True)).strip()
+            if not title or len(title) < 2:
+                continue
+            blk_txt = re.sub(r"\s+", " ", block.get_text(" ", strip=True)).strip()
+            dates = re.findall(r"(?:19|20)\d{2}[.\-/]\d{1,2}[.\-/]\d{1,2}", blk_txt)
+            prom_date_norm = _normalize_html_date_token(dates[0]) if len(dates) >= 1 else ""
+            eff_date_norm = _normalize_html_date_token(dates[1]) if len(dates) >= 2 else prom_date_norm
+            m_no = re.search(r"제\s*(\d+)\s*호", blk_txt)
+            prom_no_clean = m_no.group(1) if m_no else ""
+            sig = (mst_id, re.sub(r"\s+", "", title), eff_date_norm, prom_date_norm, prom_no_clean)
+            if sig in seen_sigs:
+                continue
+            seen_sigs.add(sig)
+            results.append(
+                {
+                    "순번": str(len(results) + 1),
+                    "법령명한글": title,
+                    "법령일련번호": mst_id,
+                    "법령ID": law_id,
+                    "소관부처명": "",
+                    "제개정구분명": "연혁",
+                    "법령구분명": "법령",
+                    "공포번호": prom_no_clean,
+                    "공포일자": prom_date_norm,
+                    "시행일자": eff_date_norm,
+                    "현행연혁코드": "연혁",
+                    "법령상세링크": href_link,
+                }
+            )
+
+    if not results:
+        plain_txt = re.sub(r"\s+", " ", soup.get_text(" ", strip=True)).strip()
+        if any(err_kw in plain_txt for err_kw in ("미승인", "등록되지 않은", "잘못된 요청", "접근이 차단", "오류가 발생", "인증키")):
+            return [], mask_sensitive_text(f"국가법령정보센터 연혁(HTML) 오류 응답: {plain_txt[:180]}")
+
+    return results, None
+
+
+def _parse_ls_history_response(
+    resp: requests.Response,
+    raw_text: str,
+) -> Tuple[List[Dict[str, Any]], str, Optional[str]]:
+    """
+    target=lsHistory 응답을 HTML / JSON / XML 어떤 형식으로 오든 자동으로 판별해 파싱합니다.
+    반환값: (연혁 항목 리스트, 파싱 형식 'HTML'|'JSON/XML', 오류 메시지 또는 None)
+    """
+    stripped = (raw_text or getattr(resp, "text", "") or "").strip()
+    lower_head = stripped[:400].lower()
+
+    # 1) JSON 또는 XML 응답이면 기존 파서로 폴백 처리
+    is_json_or_xml = (
+        stripped.startswith("{")
+        or stripped.startswith("[")
+        or stripped.startswith("<?xml")
+        or any(tag in lower_head for tag in ("<lawsearch", "<lshistorysearch", "<lawhistorysearch"))
+    )
+    if is_json_or_xml:
+        parsed, parse_err = safe_parse_json_or_xml(resp)
+        if not parse_err and parsed:
+            items, _, struct_err = _extract_law_list_or_error(parsed, "lsHistory")
+            if not struct_err:
+                return items, "JSON/XML", None
+
+    # 2) HTML 응답 파싱 (lsHistory type=HTML 표준 경로)
+    html_items, html_err = _parse_ls_history_html(stripped)
+    return html_items, "HTML", html_err
+
+
+def _resolve_mst_for_history_item(item: Dict[str, Any]) -> str:
+    """
+    HTML 연혁 행에서 MST가 직접 추출되지 않은 경우, 법령명·시행일·공포번호를 기준으로
+    lawSearch.do(target=law, nw=1,2)에서 해당 차수의 MST를 보조 조회합니다.
+    """
+    existing_mst = str(item.get("mst_id") or "").strip()
+    if existing_mst:
+        return existing_mst
+
+    oc_code = get_secret("LAW_API_OC")
+    title = str(item.get("title") or "").strip()
+    if not oc_code or "여기에_" in oc_code or not title:
+        return ""
+
+    target_eff = re.sub(r"\D", "", str(item.get("effective_date") or ""))
+    target_prom = re.sub(r"\D", "", str(item.get("promulgation_date") or ""))
+    target_no = re.sub(r"\D", "", str(item.get("promulgation_no") or ""))
+    norm_title = re.sub(r"\s+", "", title)
+
+    params = clean_request_params(
+        {
+            "OC": oc_code,
+            "target": "law",
+            "type": "JSON",
+            "search": 1,
+            "query": title,
+            "nw": "1,2",
+            "display": 50,
+            "efYd": f"{target_eff}~{target_eff}" if len(target_eff) == 8 else "",
+        }
+    )
+    resp, _, _, http_err, _ = http_get_safe_with_debug(LAW_SEARCH_URL, params=params, timeout=(5, 15))
+    if http_err or resp is None:
+        return ""
+    parsed, parse_err = safe_parse_json_or_xml(resp)
+    if parse_err or not parsed:
+        return ""
+    raw_list, _, struct_err = _extract_law_list_or_error(parsed, "law")
+    if struct_err or not raw_list:
+        return ""
+
+    for entry in raw_list:
+        if not isinstance(entry, dict):
+            continue
+        e_title = re.sub(r"\s+", "", str(entry.get("법령명한글") or ""))
+        e_mst = str(entry.get("법령일련번호") or "").strip()
+        e_eff = re.sub(r"\D", "", str(entry.get("시행일자") or ""))
+        e_prom = re.sub(r"\D", "", str(entry.get("공포일자") or ""))
+        e_no = re.sub(r"\D", "", str(entry.get("공포번호") or ""))
+        if not e_mst or e_title != norm_title:
+            continue
+        if (target_no and e_no == target_no) or (target_eff and e_eff == target_eff) or (target_prom and e_prom == target_prom):
+            return e_mst
+    return ""
+
+
 def quick_search_previous_laws(
     keyword: str,
     progress_callback=None,
-    max_items: int = 40,
+    max_items: int = 100,
+    page: int = 1,
 ) -> Dict[str, Any]:
     """
     [빠른 검색 - 구법(연혁/이전 법령) 전용 조회]
-    국가법령정보센터 연혁 API(lawSearch.do?target=lsHistory 및 target=law nw=2 / target=admrul nw=2)를
-    호출해 해당 법령·고시의 구법(연혁 차수) 목록(시행일·공포일·공포번호·MST)을 수집합니다.
+    1) `target=lsHistory&type=HTML&query={법령명}&display=100&page={page}`로 연혁 목록을 조회하고
+       HTML 테이블 파서(JSON/XML 폴백 포함)로 순번·법령명·소관부처·제개정구분·법령종류·공포번호·공포일자·시행일자·MST를 추출합니다.
+    2) 보조로 `target=law&nw=2` 및 `target=admrul&nw=2`(고시·훈령·예규 연혁)도 함께 조회합니다.
     """
     oc_code = get_secret("LAW_API_OC")
     logs: List[str] = []
@@ -4546,23 +4928,52 @@ def quick_search_previous_laws(
         (
             "law",
             "lsHistory",
-            {"OC": oc_code, "target": "lsHistory", "type": "JSON", "query": clean_kw, "display": 50},
+            {
+                "OC": oc_code,
+                "target": "lsHistory",
+                "type": "HTML",
+                "query": clean_kw,
+                "display": 100,
+                "page": max(1, int(page)),
+            },
         ),
         (
             "law",
             "law",
-            {"OC": oc_code, "target": "law", "type": "JSON", "search": 1, "query": clean_kw, "nw": "2", "display": 50},
+            {
+                "OC": oc_code,
+                "target": "law",
+                "type": "JSON",
+                "search": 1,
+                "query": clean_kw,
+                "nw": "2",
+                "display": 50,
+                "page": max(1, int(page)),
+            },
         ),
         (
             "admrul",
             "admrul",
-            {"OC": oc_code, "target": "admrul", "type": "JSON", "search": 1, "query": clean_kw, "nw": "2", "display": 30},
+            {
+                "OC": oc_code,
+                "target": "admrul",
+                "type": "JSON",
+                "search": 1,
+                "query": clean_kw,
+                "nw": "2",
+                "display": 30,
+                "page": max(1, int(page)),
+            },
         ),
     ]
 
     for api_target, parse_target, raw_params in query_plans:
         if progress_callback:
-            lbl = "법령 연혁(lsHistory)" if parse_target == "lsHistory" else ("법령 연혁(nw=2)" if api_target == "law" else "행정규칙·고시 연혁(nw=2)")
+            lbl = (
+                "법령 연혁(lsHistory · HTML)"
+                if parse_target == "lsHistory"
+                else ("법령 연혁(nw=2)" if api_target == "law" else "행정규칙·고시 연혁(nw=2)")
+            )
             progress_callback(f"🕰️ 국가법령정보센터 {lbl} 조회 중: '{clean_kw}'")
 
         params = clean_request_params(raw_params)
@@ -4572,23 +4983,37 @@ def quick_search_previous_laws(
             debug_records.append(build_debug_record(f"국가법령정보센터 ({parse_target})", final_url, params, st_code, raw_txt, str(http_err)))
             continue
 
-        parsed, parse_err = safe_parse_json_or_xml(resp)
-        if parse_err or not parsed:
-            logs.append(f"⚠️ {parse_target} 연혁 파싱 실패: {mask_sensitive_text(parse_err)}")
-            debug_records.append(build_debug_record(f"국가법령정보센터 ({parse_target})", final_url, params, st_code, raw_txt, str(parse_err)))
-            continue
-
-        raw_list, _, struct_err = _extract_law_list_or_error(parsed, parse_target)
-        if struct_err:
-            logs.append(f"⚠️ {parse_target} 연혁 오류: {struct_err}")
-            debug_records.append(build_debug_record(f"국가법령정보센터 ({parse_target})", final_url, params, st_code, raw_txt, struct_err))
-            continue
+        if parse_target == "lsHistory":
+            raw_list, fmt_used, parse_err = _parse_ls_history_response(resp, raw_txt)
+            if parse_err:
+                logs.append(f"⚠️ lsHistory 연혁({fmt_used}) 오류: {parse_err}")
+                debug_records.append(build_debug_record(f"국가법령정보센터 (lsHistory · {fmt_used})", final_url, params, st_code, raw_txt, parse_err))
+                continue
+            if not raw_list:
+                logs.append(f"ℹ️ lsHistory 연혁({fmt_used}) 파싱 결과 0건 (HTTP {st_code})")
+                debug_records.append(build_debug_record(f"국가법령정보센터 (lsHistory · {fmt_used})", final_url, params, st_code, raw_txt, "파싱된 연혁 항목 0건"))
+                continue
+        else:
+            fmt_used = "JSON/XML"
+            parsed, parse_err = safe_parse_json_or_xml(resp)
+            if parse_err or not parsed:
+                logs.append(f"⚠️ {parse_target} 연혁 파싱 실패: {mask_sensitive_text(parse_err)}")
+                debug_records.append(build_debug_record(f"국가법령정보센터 ({parse_target})", final_url, params, st_code, raw_txt, str(parse_err)))
+                continue
+            raw_list, _, struct_err = _extract_law_list_or_error(parsed, parse_target)
+            if struct_err:
+                logs.append(f"⚠️ {parse_target} 연혁 오류: {struct_err}")
+                debug_records.append(build_debug_record(f"국가법령정보센터 ({parse_target})", final_url, params, st_code, raw_txt, struct_err))
+                continue
 
         name_field = "법령명한글" if api_target == "law" else "행정규칙명"
         mst_field = "법령일련번호" if api_target == "law" else "행정규칙일련번호"
         id_field = "법령ID" if api_target == "law" else "행정규칙ID"
 
         added_here = 0
+        mst_found_here = 0
+        mst_missing_here = 0
+
         for entry in raw_list:
             if not isinstance(entry, dict):
                 continue
@@ -4596,13 +5021,17 @@ def quick_search_previous_laws(
             mst_id = str(entry.get(mst_field) or entry.get("MST") or "").strip()
             law_id = str(entry.get(id_field) or "").strip()
             status_code = str(entry.get("현행연혁코드") or "연혁").strip()
-            if not title or not mst_id:
+            if not title:
                 continue
-            # 시행예정/현행만 있는 항목 중 명시적 '시행예정' 제외 (연혁 우선, lsHistory에 현행이 섞이면 표시 구분)
             if "예정" in status_code:
                 continue
 
-            dedup = (api_target, mst_id)
+            eff_date = format_yyyymmdd(entry.get("시행일자") or "")
+            prom_date = format_yyyymmdd(entry.get("공포일자") or entry.get("발령일자") or "")
+            prom_no = str(entry.get("공포번호") or entry.get("발령번호") or "").strip()
+
+            # MST가 있으면 (api_target, mst_id)로, MST가 없으면 (api_target, title, eff_date, prom_no)로 중복 제거
+            dedup = (api_target, "mst", mst_id) if mst_id else (api_target, "meta", re.sub(r"\s+", "", title), eff_date, prom_no)
             if dedup in seen_keys:
                 continue
             seen_keys.add(dedup)
@@ -4612,19 +5041,25 @@ def quick_search_previous_laws(
                 or entry.get("행정규칙종류")
                 or ("법령" if api_target == "law" else "행정규칙/고시")
             ).strip()
-            eff_date = format_yyyymmdd(entry.get("시행일자") or "")
-            prom_date = format_yyyymmdd(entry.get("공포일자") or entry.get("발령일자") or "")
-            prom_no = str(entry.get("공포번호") or entry.get("발령번호") or "").strip()
+            ministry = str(entry.get("소관부처명") or "").strip()
+            seq_no = str(entry.get("순번") or "").strip()
             prom_info = f"제{prom_no}호 ({prom_date})" if prom_no else prom_date
             rev_type = str(entry.get("제개정구분명") or status_code or "연혁").strip()
             detail_link = str(entry.get("법령상세링크") or entry.get("행정규칙상세링크") or "").strip()
             web_link = _build_law_web_link(api_target, mst_id, title, detail_link)
 
+            if mst_id:
+                mst_found_here += 1
+            else:
+                mst_missing_here += 1
+
             items_out.append(
                 {
-                    "id": f"prev_{api_target}_{mst_id}",
+                    "id": f"prev_{api_target}_{mst_id or f'{len(items_out) + 1}_{prom_no or eff_date}'}",
+                    "seq_no": seq_no or str(len(items_out) + 1),
                     "source": "국가법령정보센터(연혁)",
                     "title": title,
+                    "ministry": ministry or "-",
                     "category": category,
                     "effective_date": eff_date,
                     "promulgation_date": prom_date,
@@ -4640,17 +5075,19 @@ def quick_search_previous_laws(
             )
             added_here += 1
 
-        logs.append(f"✅ {parse_target} 연혁 조회: {added_here}건 수집")
+        logs.append(
+            f"✅ {parse_target} 연혁 조회({fmt_used}): 총 {len(raw_list)}건 파싱 · 신규 {added_here}건 반영 "
+            f"(MST 추출: {mst_found_here}건 / 미추출: {mst_missing_here}건)"
+        )
 
-    # 연혁(구법) 항목 우선 + 화공안전 핵심 법령 우선 + 시행일 최신순 정렬
+    # 최신순/공포일순 정렬 (검색어와 법령명이 정확히 일치하는 항목 우선 → 공포일자 DESC → 시행일자 DESC)
+    norm_kw = re.sub(r"\s+", "", clean_kw)
     items_out.sort(
         key=lambda it: (
-            0 if it.get("status_code") == "연혁" else 1,
-            0 if any(fam in it["title"] for fam in TARGET_LAW_FAMILIES) else 1,
-            _law_hierarchy_rank(it["title"]),
-            it["title"],
-            -(int(re.sub(r"\D", "", it.get("effective_date") or "") or "0")),
+            0 if re.sub(r"\s+", "", it["title"]) == norm_kw else 1,
             -(int(re.sub(r"\D", "", it.get("promulgation_date") or "") or "0")),
+            -(int(re.sub(r"\D", "", it.get("effective_date") or "") or "0")),
+            -(int(re.sub(r"\D", "", it.get("mst_id") or "") or "0")),
         )
     )
     items_out = items_out[:max_items]
@@ -4800,14 +5237,14 @@ def _fetch_previous_law_history_meta(
         query_plans: List[Tuple[str, Dict[str, Any]]] = [
             (
                 "lsHistory",
-                {"OC": oc_code, "target": "lsHistory", "type": "JSON", "query": clean_title, "display": 50},
+                {"OC": oc_code, "target": "lsHistory", "type": "HTML", "query": clean_title, "display": 100, "page": 1},
             ),
         ]
         if stored_law_id:
             query_plans.append(
                 (
                     "lsHistory",
-                    {"OC": oc_code, "target": "lsHistory", "type": "JSON", "ID": stored_law_id, "display": 50},
+                    {"OC": oc_code, "target": "lsHistory", "type": "HTML", "ID": stored_law_id, "display": 100, "page": 1},
                 )
             )
         query_plans.extend(
@@ -4842,13 +5279,16 @@ def _fetch_previous_law_history_meta(
     collected_entries: List[Dict[str, Any]] = []
     for parse_target, raw_params in query_plans:
         params = clean_request_params(raw_params)
-        resp, _, _, http_err, _ = http_get_safe_with_debug(LAW_SEARCH_URL, params=params, timeout=(5, 15))
+        resp, _, raw_txt, http_err, _ = http_get_safe_with_debug(LAW_SEARCH_URL, params=params, timeout=(5, 15))
         if http_err or resp is None:
             continue
-        parsed, parse_err = safe_parse_json_or_xml(resp)
-        if parse_err or not parsed:
-            continue
-        found_list, _, struct_err = _extract_law_list_or_error(parsed, parse_target)
+        if parse_target == "lsHistory":
+            found_list, _, struct_err = _parse_ls_history_response(resp, raw_txt)
+        else:
+            parsed, parse_err = safe_parse_json_or_xml(resp)
+            if parse_err or not parsed:
+                continue
+            found_list, _, struct_err = _extract_law_list_or_error(parsed, parse_target)
         if not struct_err and found_list:
             collected_entries.extend(found_list)
             # 이미 직전 차수 후보를 확보했으면 불필요한 추가 API 호출 중단
@@ -7431,15 +7871,17 @@ def render_main_app() -> None:
                 else:
                     prev_tbl = [
                         {
+                            "순번": it.get("seq_no", str(i)),
                             "법령·고시명": it["title"],
-                            "구분": it["category"],
-                            "시행일": it["effective_date"],
-                            "공포일": it.get("promulgation_date", "-"),
-                            "공포·발령번호": it["promulgation_info"],
-                            "상태": it.get("status_code", "연혁"),
-                            "MST": it.get("mst_id", "-"),
+                            "소관부처": it.get("ministry", "-"),
+                            "제개정구분": it.get("rev_type", "-"),
+                            "법령종류": it["category"],
+                            "공포번호": f"제{it['promulgation_no']}호" if it.get("promulgation_no") else "-",
+                            "공포일자": it.get("promulgation_date", "-"),
+                            "시행일자": it["effective_date"],
+                            "MST": it.get("mst_id") or "(미추출)",
                         }
-                        for it in p_items
+                        for i, it in enumerate(p_items, start=1)
                     ]
                     st.dataframe(
                         prev_tbl,
@@ -7450,17 +7892,17 @@ def render_main_app() -> None:
                     # 특정 구법 차수 선택 → 본문 불러오기 → 구법 DB 저장
                     st.markdown("##### 📖 구법 차수 선택 · 본문 확인 및 구법 DB 저장")
                     prev_choice_labels = [
-                        f"[{i}] {it['title']} | 시행 {it['effective_date']} · 공포 {it.get('promulgation_date', '-')} "
-                        f"({it['promulgation_info']} · {it.get('status_code', '연혁')} · MST {it['mst_id']})"
+                        f"[{i}] {it['title']} | 공포 {it.get('promulgation_date', '-')} · 시행 {it['effective_date']} "
+                        f"({it['promulgation_info']} · {it.get('rev_type', '연혁')} · MST {it.get('mst_id') or '보조조회'})"
                         for i, it in enumerate(p_items, start=1)
                     ]
                     chosen_prev_lbl = st.selectbox(
-                        "확인·저장할 구법 차수 선택",
+                        "확인·저장할 구법 차수 선택 (최신 공포일순)",
                         options=prev_choice_labels,
                         index=0,
                         key="quick_prev_select_ver",
                     )
-                    chosen_prev_item = p_items[prev_choice_labels.index(chosen_prev_lbl)]
+                    chosen_prev_item = dict(p_items[prev_choice_labels.index(chosen_prev_lbl)])
 
                     prev_memo_input = st.text_input(
                         "📝 구법 DB 저장 메모 / 태그 (선택)",
@@ -7485,20 +7927,33 @@ def render_main_app() -> None:
 
                     if load_prev_btn:
                         try:
-                            with st.spinner(
-                                f"'{chosen_prev_item['title']}' (MST {chosen_prev_item['mst_id']}) 구법 본문을 불러오는 중..."
-                            ):
-                                loaded_text = collect_full_regulation_text_for_save(chosen_prev_item)
-                            st.session_state["loaded_prev_law_preview"] = {
-                                "item": chosen_prev_item,
-                                "full_text": loaded_text,
-                            }
-                            st.success(f"✅ 구법 본문 로드 완료! ({len(loaded_text):,}자)")
+                            if not chosen_prev_item.get("mst_id"):
+                                chosen_prev_item["mst_id"] = _resolve_mst_for_history_item(chosen_prev_item)
+                            if not chosen_prev_item.get("mst_id"):
+                                st.warning(
+                                    "선택한 연혁 항목에서 법령일련번호(MST)를 추출하지 못해 본문을 불러올 수 없습니다. "
+                                    "하단 '구법 연혁 API 호출 로그'에서 MST 추출 여부를 확인해 주세요."
+                                )
+                            else:
+                                with st.spinner(
+                                    f"'{chosen_prev_item['title']}' (MST {chosen_prev_item['mst_id']}) 구법 본문을 불러오는 중..."
+                                ):
+                                    loaded_text = collect_full_regulation_text_for_save(chosen_prev_item)
+                                st.session_state["loaded_prev_law_preview"] = {
+                                    "item": chosen_prev_item,
+                                    "full_text": loaded_text,
+                                }
+                                st.success(f"✅ 구법 본문 로드 완료! ({len(loaded_text):,}자)")
                         except Exception as lp_err:
                             st.error(f"❌ 구법 본문 조회 실패: {mask_sensitive_text(lp_err)}")
 
                     if save_prev_btn:
                         try:
+                            if not chosen_prev_item.get("mst_id"):
+                                chosen_prev_item["mst_id"] = _resolve_mst_for_history_item(chosen_prev_item)
+                            if not chosen_prev_item.get("mst_id"):
+                                raise RuntimeError("선택한 구법 차수의 MST(법령일련번호)를 확인하지 못했습니다.")
+
                             cached_prev_preview = st.session_state.get("loaded_prev_law_preview")
                             if (
                                 cached_prev_preview
@@ -7568,9 +8023,18 @@ def render_main_app() -> None:
                             lp_html, _ = _render_formatted_regulation_html(lp_text, keyword=p_kw, wrap_scroll_box=True)
                         st.markdown(lp_html, unsafe_allow_html=True)
 
-                with st.expander("🧾 구법 연혁 API 호출 로그 보기", expanded=False):
+                p_debug: List[Dict[str, Any]] = p_res.get("debug_records") or []
+                with st.expander("🧾 구법 연혁 API 호출 로그 보기", expanded=(len(p_items) == 0)):
                     for line in p_logs:
                         st.text(line)
+                    if p_debug:
+                        st.divider()
+                        st.markdown("**🔍 연혁 API 디버그 참고 (OC 마스킹 처리됨)**")
+                        for dbg in p_debug:
+                            st.markdown(
+                                f"- **{dbg.get('api_name', 'API')}** | HTTP `{dbg.get('status_code')}` | {dbg.get('note', '-')}"
+                            )
+                            st.code(dbg.get("response_preview") or "(응답 없음)", language="text")
         else:
             with st.form("quick_search_form"):
                 quick_keyword = st.text_input(
