@@ -324,6 +324,91 @@ MOBILE_CSS = """
         color: #0f172a;
         white-space: pre-wrap;
     }
+    /* 모바일(갤럭시 S25+ 등) 탭 바 및 개정현황 요약 카드·표 가독성 최적화 */
+    div[data-testid="stTabs"] [role="tablist"] {
+        gap: 0.35rem;
+        overflow-x: auto;
+        overflow-y: hidden;
+        flex-wrap: nowrap;
+        -webkit-overflow-scrolling: touch;
+        scrollbar-width: none;
+        padding-bottom: 0.25rem;
+    }
+    div[data-testid="stTabs"] [role="tablist"]::-webkit-scrollbar {
+        display: none;
+    }
+    div[data-testid="stTabs"] button[data-baseweb="tab"] {
+        white-space: nowrap !important;
+        flex-shrink: 0 !important;
+        padding: 0.45rem 0.72rem !important;
+        font-size: 0.9rem !important;
+        font-weight: 600 !important;
+        border-radius: 8px 8px 0 0;
+    }
+    .status-kpi-grid {
+        display: grid;
+        grid-template-columns: repeat(3, minmax(0, 1fr));
+        gap: 0.45rem;
+        margin: 0.35rem 0 0.65rem 0;
+    }
+    .status-kpi-card {
+        background-color: #f8fafc;
+        border: 1px solid #e2e8f0;
+        border-radius: 10px;
+        padding: 0.5rem 0.6rem;
+        text-align: center;
+    }
+    .status-kpi-card.warn {
+        background-color: #fffbeb;
+        border-color: #f59e0b;
+    }
+    .status-kpi-label {
+        font-size: 0.76rem;
+        color: #64748b;
+        margin-bottom: 0.15rem;
+        white-space: nowrap;
+    }
+    .status-kpi-value {
+        font-size: 1.05rem;
+        font-weight: 700;
+        color: #0f172a;
+        line-height: 1.25;
+    }
+    .status-kpi-card.warn .status-kpi-value {
+        color: #b45309;
+    }
+    .update-badge-inline {
+        display: inline-block;
+        background-color: #fef3c7;
+        color: #92400e;
+        border: 1px solid #f59e0b;
+        border-radius: 6px;
+        padding: 0.12rem 0.48rem;
+        font-size: 0.82rem;
+        font-weight: 700;
+    }
+    div[data-testid="stDataFrame"] {
+        margin-top: 0.2rem;
+        margin-bottom: 0.5rem;
+    }
+    @media (max-width: 640px) {
+        .block-container {
+            padding-top: 3.35rem !important;
+            padding-left: 0.65rem !important;
+            padding-right: 0.65rem !important;
+        }
+        .app-header-title {
+            font-size: 1.22rem !important;
+        }
+        div[data-testid="stTabs"] button[data-baseweb="tab"] {
+            padding: 0.4rem 0.62rem !important;
+            font-size: 0.84rem !important;
+        }
+        div.stButton > button, div.stFormSubmitButton > button, div.stDownloadButton > button {
+            min-height: 44px;
+            font-size: 0.94rem;
+        }
+    }
 </style>
 """
 st.markdown(MOBILE_CSS, unsafe_allow_html=True)
@@ -449,10 +534,17 @@ def get_neon_engine(db_url: str) -> Engine:
             source_url TEXT,
             full_text TEXT,
             user_memo TEXT,
-            saved_at TIMESTAMP DEFAULT NOW()
+            saved_at TIMESTAMP DEFAULT NOW(),
+            last_checked_at TIMESTAMP,
+            update_needed BOOLEAN DEFAULT FALSE,
+            latest_notice TEXT
         );
         CREATE INDEX IF NOT EXISTS idx_saved_regulations_saved_at
             ON saved_regulations (saved_at DESC);
+
+        ALTER TABLE saved_regulations ADD COLUMN IF NOT EXISTS last_checked_at TIMESTAMP;
+        ALTER TABLE saved_regulations ADD COLUMN IF NOT EXISTS update_needed BOOLEAN DEFAULT FALSE;
+        ALTER TABLE saved_regulations ADD COLUMN IF NOT EXISTS latest_notice TEXT;
         """
     )
     with engine.begin() as conn:
@@ -545,6 +637,106 @@ def delete_compliance_log(log_id: int) -> None:
         conn.execute(text("DELETE FROM compliance_logs WHERE id = :id"), {"id": log_id})
 
 
+def classify_regulation_group(reg: Dict[str, Any]) -> str:
+    """
+    저장된 법령·고시·지침 레코드를 모바일 개정현황 표의 5대 표준 구분
+    ('법' / '시행령' / '시행규칙' / '고시' / 'KOSHA GUIDE') 중 하나로 분류합니다.
+    """
+    source = str(reg.get("source") or "").strip()
+    category = str(reg.get("category") or "").strip()
+    title = str(reg.get("title") or "").strip()
+    doc_key = str(reg.get("doc_key") or "").strip().lower()
+    src_cat_upper = f"{source} {category}".upper()
+
+    if "KOSHA" in src_cat_upper or "기술지침" in category or doc_key.startswith("kosha_"):
+        return "KOSHA GUIDE"
+
+    if (
+        doc_key.startswith("admrul_")
+        or doc_key.startswith("admbyl_")
+        or any(k in category for k in ("고시", "훈령", "예규", "행정규칙"))
+        or "행정규칙" in source
+    ):
+        return "고시"
+
+    if (
+        "시행규칙" in title
+        or any(k in category for k in ("부령", "총리령", "시행규칙"))
+        or title.endswith("규칙")
+    ):
+        return "시행규칙"
+
+    if "시행령" in title or "대통령령" in category or "시행령" in category:
+        return "시행령"
+
+    if any(k in title for k in ("고시", "훈령", "예규")) and not any(k in category for k in ("법률", "대통령령", "부령")):
+        return "고시"
+
+    return "법"
+
+
+def extract_reg_dates(reg: Dict[str, Any]) -> Tuple[str, str]:
+    """
+    saved_regulations 행의 promulgation_info, full_text 상단 헤더, saved_at에서
+    (시행일, 공포일)을 모바일 표 표시용으로 깔끔하게 추출합니다.
+    """
+    prom_info = str(reg.get("promulgation_info") or "").strip()
+    full_text = str(reg.get("full_text") or "")
+    header_snippet = "\n".join(full_text.splitlines()[:10])
+    combined = f"{prom_info}\n{header_snippet}"
+
+    eff_date = ""
+    prom_date = ""
+
+    # 1) 시행일 / 제·개정일 추출
+    m_eff = re.search(
+        r"(?:시행/일자|시행일\s*/\s*발령일|시행일자|시행일|제[·ㆍ]개정일)\s*[:：\*]*\s*(\d{4}-\d{2}-\d{2}|\d{4}\.\d{2}\.\d{2}|\d{4}년\s*제[·ㆍ]개정)",
+        combined,
+    )
+    if m_eff:
+        eff_date = m_eff.group(1).replace(".", "-").strip()
+
+    # 2) 공포일 / 발령일 추출 (예: "번호: 제34567호 (2024-06-25)" 또는 "공포일: 2024-06-25")
+    m_prom = re.search(
+        r"(?:번호|공포[·ㆍ]발령번호|공포번호|발령번호)\s*[:：\*]*[^|\n]*?\((\d{4}-\d{2}-\d{2})\)",
+        combined,
+    )
+    if not m_prom:
+        m_prom = re.search(
+            r"(?:공포일자|공포일|발령일자|발령일)\s*[:：\*]*\s*(\d{4}-\d{2}-\d{2})",
+            combined,
+        )
+    if m_prom:
+        prom_date = m_prom.group(1).strip()
+    else:
+        # 번호 뒤에 단독 YYYY-MM-DD가 온 경우 (예: "번호: 2024-05-10")
+        m_prom_plain = re.search(
+            r"(?:번호|공포[·ㆍ]발령번호)\s*[:：\*]*\s*(\d{4}-\d{2}-\d{2})",
+            combined,
+        )
+        if m_prom_plain:
+            prom_date = m_prom_plain.group(1).strip()
+
+    # 3) KOSHA GUIDE 지침코드(예: P-102-2023)에서 연도 보완
+    if not eff_date or not prom_date:
+        m_code_yr = re.search(r"\b[A-Z]-\d{1,3}-(\d{4})\b", combined)
+        if m_code_yr:
+            yr_label = f"{m_code_yr.group(1)}년"
+            if not eff_date:
+                eff_date = yr_label
+            if not prom_date:
+                prom_date = yr_label
+
+    # 4) 공포일 미확인 시 저장일(saved_at) 보조 표기 (시행일은 실제 날짜가 없으면 '-')
+    saved_at_str = str(reg.get("saved_at") or "").strip()[:10]
+    if not eff_date:
+        eff_date = "-"
+    if not prom_date:
+        prom_date = f"{saved_at_str}(저장)" if re.match(r"^\d{4}-\d{2}-\d{2}$", saved_at_str) else "-"
+
+    return eff_date, prom_date
+
+
 def upsert_saved_regulation(
     source: str,
     category: str,
@@ -557,7 +749,8 @@ def upsert_saved_regulation(
 ) -> Tuple[int, int]:
     """
     법령·고시·KOSHA GUIDE 실제 전체 원문을 Neon DB의 saved_regulations 테이블에 저장(UPSERT)합니다.
-    같은 doc_key가 이미 존재하면 오류 없이 최신 원문과 메모로 덮어쓰기 업데이트합니다.
+    같은 doc_key가 이미 존재하면 오류 없이 최신 원문과 메모로 덮어쓰기 업데이트하며,
+    업데이트 필요 플래그(update_needed)를 초기화하고 last_checked_at을 현재 시각으로 갱신합니다.
     반환값: (저장된 행 ID, 저장된 원문 글자 수)
     """
     engine = get_neon_engine(get_secret("NEON_DATABASE_URL"))
@@ -568,11 +761,13 @@ def upsert_saved_regulation(
         """
         INSERT INTO saved_regulations (
             source, category, doc_key, title,
-            promulgation_info, source_url, full_text, user_memo, saved_at
+            promulgation_info, source_url, full_text, user_memo,
+            saved_at, last_checked_at, update_needed, latest_notice
         )
         VALUES (
             :source, :category, :doc_key, :title,
-            :promulgation_info, :source_url, :full_text, :user_memo, NOW()
+            :promulgation_info, :source_url, :full_text, :user_memo,
+            NOW(), NOW(), FALSE, ''
         )
         ON CONFLICT (doc_key) DO UPDATE SET
             source = EXCLUDED.source,
@@ -585,7 +780,10 @@ def upsert_saved_regulation(
                 WHEN EXCLUDED.user_memo <> '' THEN EXCLUDED.user_memo
                 ELSE saved_regulations.user_memo
             END,
-            saved_at = NOW()
+            saved_at = NOW(),
+            last_checked_at = NOW(),
+            update_needed = FALSE,
+            latest_notice = ''
         RETURNING id;
         """
     )
@@ -610,12 +808,16 @@ def upsert_saved_regulation(
 def fetch_saved_regulations(
     category_filter: str = "전체",
     search_keyword: str = "",
-    limit: int = 50,
+    limit: int = 100,
 ) -> List[Dict[str, Any]]:
-    """Neon DB의 saved_regulations 테이블에서 저장된 원문 목록을 구분·키워드로 조회합니다."""
+    """
+    Neon DB의 saved_regulations 테이블에서 저장된 원문 목록을 구분·키워드로 조회합니다.
+    - 세분화 필터('법', '시행령', '시행규칙', '고시', 'KOSHA GUIDE')와
+      보관함 통합 필터('법령', '고시·행정규칙', 'KOSHA GUIDE')를 모두 지원합니다.
+    """
     engine = get_neon_engine(get_secret("NEON_DATABASE_URL"))
     where_clauses: List[str] = []
-    params: Dict[str, Any] = {"limit": limit}
+    params: Dict[str, Any] = {"limit": max(limit, 200) if category_filter in ("법", "시행령", "시행규칙", "고시") else limit}
 
     if category_filter == "법령":
         where_clauses.append(
@@ -640,7 +842,8 @@ def fetch_saved_regulations(
     if search_keyword.strip():
         where_clauses.append(
             "(title ILIKE :kw OR COALESCE(user_memo, '') ILIKE :kw "
-            "OR COALESCE(full_text, '') ILIKE :kw OR COALESCE(promulgation_info, '') ILIKE :kw)"
+            "OR COALESCE(full_text, '') ILIKE :kw OR COALESCE(promulgation_info, '') ILIKE :kw "
+            "OR COALESCE(latest_notice, '') ILIKE :kw)"
         )
         params["kw"] = f"%{search_keyword.strip()}%"
 
@@ -648,16 +851,45 @@ def fetch_saved_regulations(
     query_sql = text(
         f"""
         SELECT id, source, category, doc_key, title,
-               promulgation_info, source_url, full_text, user_memo, saved_at
+               promulgation_info, source_url, full_text, user_memo, saved_at,
+               last_checked_at, COALESCE(update_needed, FALSE) AS update_needed,
+               COALESCE(latest_notice, '') AS latest_notice
         FROM saved_regulations
         {where_sql}
-        ORDER BY saved_at DESC, id DESC
+        ORDER BY COALESCE(update_needed, FALSE) DESC, saved_at DESC, id DESC
         LIMIT :limit;
         """
     )
     with engine.connect() as conn:
-        rows = conn.execute(query_sql, params).mappings().all()
-        return [dict(row) for row in rows]
+        rows = [dict(row) for row in conn.execute(query_sql, params).mappings().all()]
+
+    # 세분화 구분 필터('법', '시행령', '시행규칙', '고시')는 classify_regulation_group 기준과 100% 일치시킴
+    if category_filter in ("법", "시행령", "시행규칙", "고시"):
+        rows = [r for r in rows if classify_regulation_group(r) == category_filter][:limit]
+
+    return rows
+
+
+def mark_regulation_check_result(reg_id: int, update_needed: bool, latest_notice: str = "") -> None:
+    """법령·규정 개정 여부 점검 결과(last_checked_at, update_needed, latest_notice)를 Neon DB에 기록합니다."""
+    engine = get_neon_engine(get_secret("NEON_DATABASE_URL"))
+    with engine.begin() as conn:
+        conn.execute(
+            text(
+                """
+                UPDATE saved_regulations
+                SET last_checked_at = NOW(),
+                    update_needed = :update_needed,
+                    latest_notice = :latest_notice
+                WHERE id = :id;
+                """
+            ),
+            {
+                "id": reg_id,
+                "update_needed": bool(update_needed),
+                "latest_notice": (latest_notice or "").strip(),
+            },
+        )
 
 
 def update_saved_regulation_memo(reg_id: int, new_memo: str) -> None:
@@ -1508,17 +1740,99 @@ def _build_kosha_guide_portal_link(entry: Dict[str, Any]) -> str:
     return KOSHA_PORTAL_GUIDE_URL
 
 
+KOSHA_OBSOLETE_STATUS_KEYS = (
+    "abolishYn",
+    "abolish_yn",
+    "delYn",
+    "del_yn",
+    "useYn",
+    "use_yn",
+    "status",
+    "state",
+    "stateNm",
+    "statusNm",
+    "gubun",
+    "폐지여부",
+    "상태",
+    "사용여부",
+    "유효여부",
+    "시행상태",
+)
+
+KOSHA_OBSOLETE_STRONG_RE = re.compile(
+    r"(\(\s*폐지\s*\)|\[\s*폐지\s*\]|폐지됨|효력\s*상실|사용\s*중지|폐지\s*지침|폐지된\s*지침|폐지되었습니다|폐지되었다|본\s*지침은\s*폐지|이\s*지침은\s*폐지)",
+    flags=re.IGNORECASE,
+)
+
+
+def _is_obsolete_kosha_guide(
+    entry: Dict[str, Any],
+    raw_title: str = "",
+    category: str = "",
+    body_full: str = "",
+) -> bool:
+    """
+    KOSHA 스마트검색 API 응답 항목이 '폐지(효력상실)' 지침인지 판별합니다.
+    - 제목·구분·상태/여부 필드·본문 및 기타 필드에 폐지 표시('폐지', '(폐지)', '[폐지]', '폐지됨', '효력상실' 등)가
+      있으면 True를 반환하여 검색 목록과 상세 보기에서 제외합니다.
+    """
+    # 1) 상태/여부 전용 필드 점검
+    for key in KOSHA_OBSOLETE_STATUS_KEYS:
+        if key not in entry or entry.get(key) is None:
+            continue
+        val_str = _strip_html_tags(str(entry.get(key))).strip()
+        val_low = val_str.lower()
+        if key in ("abolishYn", "abolish_yn", "delYn", "del_yn", "폐지여부"):
+            if val_low in ("y", "yes", "1", "true", "폐지", "폐지됨"):
+                return True
+        elif key in ("useYn", "use_yn", "사용여부", "유효여부"):
+            if val_low in ("n", "no", "0", "false", "미사용", "폐지"):
+                return True
+        elif any(tok in val_str for tok in ("폐지", "효력상실", "효력 상실", "사용중지", "폐기")):
+            return True
+
+    # 2) 제목·구분 필드: '폐지' 단어 또는 효력상실 표기 포함 시 즉시 제외
+    title_cat_blob = f"{raw_title} {category}"
+    if any(tok in title_cat_blob for tok in ("폐지", "효력상실", "효력 상실", "사용중지")):
+        return True
+
+    # 3) 본문(머리말 200자 및 전체 본문) 점검
+    if body_full:
+        if KOSHA_OBSOLETE_STRONG_RE.search(body_full):
+            return True
+        head_body = body_full[:200]
+        if re.search(r"(?:^|\s|[\(\[\-:|/])폐지(?:\s*[:：\(\[\-\d]|$|지침|됨)", head_body):
+            return True
+
+    # 4) entry의 나머지 모든 문자열 필드 점검
+    for k, v in entry.items():
+        if k in ("content", "highlight_content", "title", "sj", "guideNm", "docTitle", "category"):
+            continue
+        if isinstance(v, (str, int, float)):
+            s_val = _strip_html_tags(str(v)).strip()
+            if not s_val:
+                continue
+            if KOSHA_OBSOLETE_STRONG_RE.search(s_val) or (
+                len(s_val) <= 60 and any(tok in s_val for tok in ("폐지", "효력상실"))
+            ):
+                return True
+
+    return False
+
+
 def _extract_kosha_items_from_parsed(
     parsed: Dict[str, Any],
     keyword: str,
     max_items: int = 10,
     kosha_guide_only: bool = True,
-) -> Tuple[List[Dict[str, Any]], Optional[str]]:
+    exclude_obsolete: bool = True,
+) -> Tuple[List[Dict[str, Any]], Optional[str], int]:
     """
     KOSHA 스마트검색(smartSearch) 공식 응답 명세(response.header / response.body.items.item)에서
     오류 코드를 점검하고 화면 출력용 항목 리스트를 추출합니다.
     - kosha_guide_only=True이면 응답의 category가 '7'(KOSHA GUIDE) 또는 '기술지침'인 항목만 엄격 필터링합니다.
-    - 원문 보기 링크는 국가법령정보센터가 아니라 안전보건공단 기술지침 검색 페이지로 연결합니다.
+    - exclude_obsolete=True이면 폐지/효력상실 지침을 제외하고, 제외된 건수(filtered_obsolete_count)를 함께 반환합니다.
+    - 원문 보기 링크는 국가법령정보센터가 아니라 안전보건공단 신규 산업안전포털 기술지원규정 페이지로 연결합니다.
     """
     header = (
         parsed.get("response", {}).get("header")
@@ -1529,15 +1843,16 @@ def _extract_kosha_items_from_parsed(
         res_code = str(header.get("resultCode", "")).strip()
         res_msg = str(header.get("resultMsg", "")).strip()
         if res_code and res_code not in ("00", "0", "200", "NORMAL_SERVICE", "OK"):
-            return [], mask_sensitive_text(f"KOSHA API 응답 오류 (코드 {res_code}): {res_msg or '상세 메시지 없음'}")
+            return [], mask_sensitive_text(f"KOSHA API 응답 오류 (코드 {res_code}): {res_msg or '상세 메시지 없음'}"), 0
 
     top_code = str(parsed.get("resultCode") or parsed.get("errorCode") or "").strip()
     if top_code and top_code not in ("00", "0", "200", "NORMAL_SERVICE", "OK"):
         top_msg = str(parsed.get("resultMsg") or parsed.get("errorMsg") or parsed.get("message") or "").strip()
-        return [], mask_sensitive_text(f"KOSHA API 응답 오류 (코드 {top_code}): {top_msg or '상세 메시지 없음'}")
+        return [], mask_sensitive_text(f"KOSHA API 응답 오류 (코드 {top_code}): {top_msg or '상세 메시지 없음'}"), 0
 
     raw_records = _find_candidate_dict_lists(parsed)
     items_out: List[Dict[str, Any]] = []
+    filtered_obsolete_count = 0
 
     for idx, entry in enumerate(raw_records, start=1):
         if len(items_out) >= max_items:
@@ -1606,6 +1921,16 @@ def _extract_kosha_items_from_parsed(
             one_line = _strip_html_tags(body_full)
             raw_title = one_line[:80] + ("..." if len(one_line) > 80 else "")
 
+        # 폐지된 KOSHA GUIDE 항목은 목록과 상세 보기에서 완전히 제외
+        if exclude_obsolete and _is_obsolete_kosha_guide(
+            entry=entry,
+            raw_title=raw_title,
+            category=category,
+            body_full=body_full,
+        ):
+            filtered_obsolete_count += 1
+            continue
+
         # 공식 KOSHA GUIDE 지침코드(예: P-102-2023) 및 순수 지침명 추출 (제목·본문·ID 모두 탐색)
         doc_id_raw = str(entry.get("doc_id") or entry.get("guideNo") or entry.get("koshaGuideNo") or "")
         code_match = re.search(r"\b([A-Z]-\d{1,3}-\d{4})\b", f"{raw_title} {doc_id_raw} {body_full}")
@@ -1664,7 +1989,7 @@ def _extract_kosha_items_from_parsed(
             }
         )
 
-    return items_out, None
+    return items_out, None, filtered_obsolete_count
 
 
 def _call_kosha_smart_search(
@@ -1672,12 +1997,13 @@ def _call_kosha_smart_search(
     max_items: int = 10,
     category: str = KOSHA_GUIDE_CATEGORY_CODE,
     progress_callback=None,
-) -> Tuple[List[Dict[str, Any]], List[str], List[str], List[Dict[str, Any]]]:
+) -> Tuple[List[Dict[str, Any]], List[str], List[str], List[Dict[str, Any]], int]:
     """
     공공데이터포털 한국산업안전보건공단 안전보건법령 스마트검색 API를 공식 가이드 명세에 100% 맞춰 호출합니다.
     - 필수 파라미터: serviceKey(Decoding 정규화), pageNo(>=1), numOfRows, searchValue, category(기본값 "7": KOSHA GUIDE 전용!)
-    - 빈 값 파라미터는 요청에서 제외하고, serviceKey가 2중 인코딩(%25...)되지 않도록 처리합니다.
+    - 폐지된 지침을 제외하고도 충분한 현행 지침을 확보할 수 있도록 여유 건수(최대 30건)를 요청합니다.
     - 0건이거나 오류 발생 시 디버그 정보(마스킹된 URL/파라미터, HTTP 상태코드, 응답 원문 500자)를 기록합니다.
+    - 반환값: (현행 항목 리스트, 로그, 오류, 디버그 목록, 제외된 폐지 지침 건수)
     """
     api_key = get_secret("DATA_GO_KR_API_KEY")
     kosha_api_url = resolve_kosha_api_url()
@@ -1691,7 +2017,7 @@ def _call_kosha_smart_search(
 
     if not api_key or "여기에_" in api_key:
         logs.append("ℹ️ `DATA_GO_KR_API_KEY` 미설정 → 안전보건공단 공개 검색 보조 시도")
-        return items_out, logs, errors, debug_records
+        return items_out, logs, errors, debug_records, 0
 
     if progress_callback:
         cat_label = KOSHA_CATEGORY_LABELS.get(effective_category, effective_category)
@@ -1699,11 +2025,12 @@ def _call_kosha_smart_search(
 
     # Decoding 키로 정규화: requests가 1회만 URL-encode하므로 이중 인코딩(%25...) 원천 차단
     decoded_key = unquote(api_key.strip())
+    fetch_rows = min(max(max_items * 2, 20), 30)
     req_params = clean_request_params(
         {
             "serviceKey": decoded_key,
             "pageNo": 1,
-            "numOfRows": max_items,
+            "numOfRows": fetch_rows,
             search_param: keyword.strip(),
             "category": effective_category,
         }
@@ -1728,7 +2055,7 @@ def _call_kosha_smart_search(
                 note=err_txt,
             )
         )
-        return items_out, logs, errors, debug_records
+        return items_out, logs, errors, debug_records, 0
 
     parsed, parse_err = safe_parse_json_or_xml(resp)
     if parse_err or not parsed:
@@ -1745,13 +2072,14 @@ def _call_kosha_smart_search(
                 note=err_txt,
             )
         )
-        return items_out, logs, errors, debug_records
+        return items_out, logs, errors, debug_records, 0
 
-    extracted, api_err = _extract_kosha_items_from_parsed(
+    extracted, api_err, obsolete_filtered = _extract_kosha_items_from_parsed(
         parsed,
         keyword=keyword,
         max_items=max_items,
         kosha_guide_only=(effective_category == KOSHA_GUIDE_CATEGORY_CODE),
+        exclude_obsolete=True,
     )
     if api_err:
         safe_api_err = mask_sensitive_text(api_err)
@@ -1767,12 +2095,16 @@ def _call_kosha_smart_search(
                 note=safe_api_err,
             )
         )
-        return items_out, logs, errors, debug_records
+        return items_out, logs, errors, debug_records, obsolete_filtered
 
     items_out = extracted
-    logs.append(f"✅ 공공데이터포털 KOSHA GUIDE API('{keyword}', category={effective_category}): {len(items_out)}건 조회")
+    obsolete_note = f" (폐지 지침 {obsolete_filtered}건 제외)" if obsolete_filtered > 0 else ""
+    logs.append(
+        f"✅ 공공데이터포털 KOSHA GUIDE API('{keyword}', category={effective_category}): "
+        f"현행 {len(items_out)}건 조회{obsolete_note}"
+    )
 
-    if len(items_out) == 0:
+    if len(items_out) == 0 and obsolete_filtered == 0:
         debug_records.append(
             build_debug_record(
                 api_name=f"공공데이터포털 KOSHA GUIDE (category={effective_category})",
@@ -1784,7 +2116,7 @@ def _call_kosha_smart_search(
             )
         )
 
-    return items_out, logs, errors, debug_records
+    return items_out, logs, errors, debug_records, obsolete_filtered
 
 
 def module2_search_kosha_guides(
@@ -1794,7 +2126,7 @@ def module2_search_kosha_guides(
 ) -> Tuple[str, List[str]]:
     """
     [2단계 모듈] 공공데이터포털 KOSHA 스마트검색 API를 우선 호출하여
-    KOSHA Guide 및 안전보건 자료를 수집하고, 결과가 없을 경우 안전보건공단 공개 검색을 보조 시도합니다.
+    현행 KOSHA Guide(폐지 지침 제외) 및 안전보건 자료를 수집합니다.
     """
     logs: List[str] = []
     chem_main = re.split(r"[\s,(/]+", chemical_name.strip())[0] if chemical_name.strip() else "화학"
@@ -1805,9 +2137,9 @@ def module2_search_kosha_guides(
     found_any = False
     seen_titles = set()
 
-    # [방법 1] 공공데이터포털 KOSHA 스마트검색 API — KOSHA GUIDE 전용 카테고리(category=7)만 조회
+    # [방법 1] 공공데이터포털 KOSHA 스마트검색 API — KOSHA GUIDE 전용 카테고리(category=7) 현행 지침만 조회
     for term in search_terms:
-        api_items, api_logs, _, _ = _call_kosha_smart_search(
+        api_items, api_logs, _, _, _ = _call_kosha_smart_search(
             keyword=term,
             max_items=5,
             category=KOSHA_GUIDE_CATEGORY_CODE,
@@ -2727,21 +3059,24 @@ def quick_search_kosha_guides(
     category: str = KOSHA_GUIDE_CATEGORY_CODE,
     progress_callback=None,
     max_items: int = 10,
-) -> Tuple[List[Dict[str, Any]], List[str], List[str], List[Dict[str, Any]]]:
+) -> Tuple[List[Dict[str, Any]], List[str], List[str], List[Dict[str, Any]], int]:
     """
     [빠른 검색 - 공공데이터포털 KOSHA GUIDE 전용 API (category=7)]
-    법령 조문이 섞이지 않도록 반드시 KOSHA GUIDE 전용 카테고리 코드(category="7")로 호출합니다.
-    (폐지된 구형 웹 검색 크롤링은 제거하고 공공데이터포털 공식 API만 사용)
+    법령 조문 및 폐지 지침이 섞이지 않도록 KOSHA GUIDE 전용 카테고리(category="7")에서 현행 지침만 반환합니다.
     """
-    items_out, logs, errors, debug_records = _call_kosha_smart_search(
+    items_out, logs, errors, debug_records, obsolete_filtered = _call_kosha_smart_search(
         keyword=keyword,
         max_items=max_items,
         category=KOSHA_GUIDE_CATEGORY_CODE,
         progress_callback=progress_callback,
     )
-    if not items_out:
+    if not items_out and obsolete_filtered > 0:
+        logs.append(
+            f"ℹ️ 검색된 KOSHA GUIDE 중 폐지 항목 {obsolete_filtered}건을 제외하여 현행 지침 0건"
+        )
+    elif not items_out:
         logs.append(f"ℹ️ KOSHA GUIDE API 조회 결과 0건 — 신규 산업안전포털({KOSHA_PORTAL_GUIDE_URL}) 직접 검색 참고")
-    return items_out, logs, errors, debug_records
+    return items_out, logs, errors, debug_records, obsolete_filtered
 
 
 def quick_search_public_sources(
@@ -2756,7 +3091,7 @@ def quick_search_public_sources(
     [빠른 검색 통합 실행기]
     선택된 공공 API(국가법령정보센터 법령 / 별표·서식 전용 / KOSHA 스마트검색)를 각각 독립된 예외 처리로 조회합니다.
     - 어느 한쪽 API가 실패(예: 별표·서식 미승인, KOSHA 오류)하더라도 나머지 조회 결과는 화면에 정상 출력됩니다.
-    - 0건이거나 오류가 발생하면 디버그 정보(마스킹된 URL/파라미터, HTTP 상태코드, 응답 500자)를 함께 반환합니다.
+    - KOSHA GUIDE에서 폐지된 항목은 자동 제외하며, 제외 건수(kosha_obsolete_filtered)를 함께 반환합니다.
     """
     all_items: List[Dict[str, Any]] = []
     all_logs: List[str] = []
@@ -2765,6 +3100,7 @@ def quick_search_public_sources(
     law_count = 0
     byl_count = 0
     kosha_count = 0
+    kosha_obsolete_filtered = 0
 
     if include_law:
         try:
@@ -2801,12 +3137,13 @@ def quick_search_public_sources(
 
     if include_kosha:
         try:
-            kosha_items, kosha_logs, kosha_errs, kosha_debug = quick_search_kosha_guides(
+            kosha_items, kosha_logs, kosha_errs, kosha_debug, obsolete_cnt = quick_search_kosha_guides(
                 keyword=keyword,
                 category=kosha_category,
                 progress_callback=progress_callback,
             )
             kosha_count = len(kosha_items)
+            kosha_obsolete_filtered = obsolete_cnt
             all_items.extend(kosha_items)
             all_logs.extend([mask_sensitive_text(x) for x in kosha_logs])
             all_errors.extend([mask_sensitive_text(x) for x in kosha_errs])
@@ -2825,6 +3162,7 @@ def quick_search_public_sources(
         "law_count": law_count,
         "byl_count": byl_count,
         "kosha_count": kosha_count,
+        "kosha_obsolete_filtered": kosha_obsolete_filtered,
         "include_law": include_law,
         "include_byl": include_byl,
         "include_kosha": include_kosha,
@@ -3150,6 +3488,347 @@ def collect_full_regulation_text_for_save(item: Dict[str, Any]) -> str:
         str(item.get("excerpt") or ""),
     ]
     return "\n".join(lines).strip()
+
+
+# ------------------------------------------------------------------------------
+# [블록 9-3] 주 1회(7일 주기) 법령·고시 개정 자동 점검 및 최신 원문 DB 갱신 엔진
+# 비유: 보관함에 넣어 둔 법령집이 1주일 넘게 점검되지 않았으면 국가법령정보센터에
+#       최신 시행일·공포일·일련번호를 조회해 "개정판이 나왔으니 갱신하세요" 딱지를 붙여주는 사서입니다.
+# ------------------------------------------------------------------------------
+WEEKLY_CHECK_INTERVAL_DAYS = 7
+
+
+def is_regulation_check_overdue(last_checked_at: Any, days: int = WEEKLY_CHECK_INTERVAL_DAYS) -> bool:
+    """last_checked_at이 비어 있거나 현재 시각 기준 지정 일수(기본 7일) 이상 지났으면 True를 반환합니다."""
+    if not last_checked_at:
+        return True
+    try:
+        dt_val: Optional[datetime] = None
+        if isinstance(last_checked_at, datetime):
+            dt_val = last_checked_at
+        elif isinstance(last_checked_at, str):
+            dt_val = datetime.fromisoformat(last_checked_at.replace("Z", "+00:00"))
+        if dt_val is None:
+            return True
+
+        now_utc = datetime.now(timezone.utc)
+        if dt_val.tzinfo is None:
+            # Neon TIMESTAMP(tz 없음)는 기본적으로 UTC 기준 NOW()로 저장됨
+            dt_val = dt_val.replace(tzinfo=timezone.utc)
+        else:
+            dt_val = dt_val.astimezone(timezone.utc)
+        return (now_utc - dt_val) >= timedelta(days=days)
+    except Exception:
+        return True
+
+
+def _infer_law_api_meta_from_saved_row(reg: Dict[str, Any]) -> Tuple[Optional[str], str, str]:
+    """
+    저장된 원문 1건에서 국가법령정보센터 점검용 (api_target, stored_law_id, stored_mst_id)를 추출합니다.
+    - KOSHA GUIDE나 개별 별표 전용 항목(licbyl/admbyl)은 개정 비교 대상에서 제외(None 반환)합니다.
+    """
+    doc_key = str(reg.get("doc_key") or "").strip()
+    source = str(reg.get("source") or "").strip()
+    source_url = str(reg.get("source_url") or "").strip()
+    group = classify_regulation_group(reg)
+
+    if group == "KOSHA GUIDE" or "KOSHA" in source.upper():
+        return None, "", ""
+    if doc_key.startswith(("licbyl_", "admbyl_", "kosha_")):
+        return None, "", ""
+
+    api_target: Optional[str] = None
+    if doc_key.startswith("admrul_") or group == "고시":
+        api_target = "admrul"
+    elif doc_key.startswith("law_") or group in ("법", "시행령", "시행규칙") or "국가법령정보센터" in source:
+        api_target = "law"
+
+    stored_law_id = ""
+    stored_mst_id = ""
+    m_id = re.match(r"^(?:law|admrul)_id_(\d+)$", doc_key)
+    if m_id:
+        stored_law_id = m_id.group(1)
+    m_mst = re.match(r"^(?:law|admrul)_mst_(\d+)$", doc_key)
+    if m_mst:
+        stored_mst_id = m_mst.group(1)
+
+    if not stored_mst_id and source_url:
+        m_url_mst = re.search(r"(?:lsiSeq|admRulSeq|MST)=(\d+)", source_url, flags=re.IGNORECASE)
+        if m_url_mst:
+            stored_mst_id = m_url_mst.group(1)
+
+    return api_target, stored_law_id, stored_mst_id
+
+
+def _fetch_latest_law_meta(
+    title: str,
+    api_target: str,
+    oc_code: str,
+    stored_law_id: str = "",
+) -> Tuple[Optional[Dict[str, Any]], Optional[str]]:
+    """
+    국가법령정보센터 lawSearch.do를 호출해 특정 법령·행정규칙의 최신 현행 메타데이터
+    (시행일자, 공포/발령일자, 공포/발령번호, 일련번호 MST 등)를 조회합니다.
+    """
+    clean_title = (title or "").strip()
+    if not clean_title:
+        return None, "법령명이 비어 있습니다."
+
+    params = clean_request_params(
+        {
+            "OC": oc_code,
+            "target": api_target,
+            "type": "JSON",
+            "search": 1,
+            "query": clean_title,
+            "display": 20,
+        }
+    )
+    resp, _, _, http_err, _ = http_get_safe_with_debug(LAW_SEARCH_URL, params=params, timeout=(5, 15))
+    if http_err or resp is None:
+        return None, f"조회 실패: {mask_sensitive_text(http_err)}"
+
+    parsed, parse_err = safe_parse_json_or_xml(resp)
+    if parse_err or not parsed:
+        return None, f"응답 파싱 실패: {mask_sensitive_text(parse_err)}"
+
+    raw_list, _, struct_err = _extract_law_list_or_error(parsed, api_target)
+    if struct_err:
+        return None, mask_sensitive_text(struct_err)
+    if not raw_list:
+        return None, "국가법령정보센터에서 일치하는 최신 법령을 찾지 못했습니다."
+
+    name_field = "법령명한글" if api_target == "law" else "행정규칙명"
+    mst_field = "법령일련번호" if api_target == "law" else "행정규칙일련번호"
+    id_field = "법령ID" if api_target == "law" else "행정규칙ID"
+    norm_target_title = re.sub(r"\s+", "", clean_title)
+
+    # 정확 매칭 후보 선정: 1) 법령ID 일치 → 2) 공백 제거 제목 완전 일치
+    candidates: List[Tuple[int, str, str, Dict[str, Any]]] = []
+    for entry in raw_list:
+        if not isinstance(entry, dict):
+            continue
+        e_title = str(entry.get(name_field) or "").strip()
+        e_id = str(entry.get(id_field) or "").strip()
+        e_status = str(entry.get("현행연혁코드") or "").strip()
+        e_eff = str(entry.get("시행일자") or "").strip()
+        e_prom = str(entry.get("공포일자") or entry.get("발령일자") or "").strip()
+
+        id_matched = bool(stored_law_id and e_id and e_id == stored_law_id)
+        title_matched = bool(e_title and re.sub(r"\s+", "", e_title) == norm_target_title)
+        if not id_matched and not title_matched:
+            continue
+
+        # 우선순위: 현행(0) > 시행예정(1) > 기타(2), ID 일치 가산점
+        status_rank = 0 if e_status in ("현행", "") else (1 if "예정" in e_status else 2)
+        match_rank = status_rank * 2 + (0 if id_matched else 1)
+        candidates.append((match_rank, e_eff, e_prom, entry))
+
+    if not candidates:
+        return None, f"'{clean_title}'와 정확히 일치하는 현행 법령을 찾지 못했습니다."
+
+    # match_rank가 낮고(현행+ID일치), 시행일·공포일이 최신인 항목 선택
+    candidates.sort(key=lambda x: (x[0], -(int(re.sub(r"\D", "", x[1]) or "0")), -(int(re.sub(r"\D", "", x[2]) or "0"))))
+    best = candidates[0][3]
+
+    mst_id = str(best.get(mst_field) or "").strip()
+    law_id = str(best.get(id_field) or "").strip()
+    latest_title = str(best.get(name_field) or clean_title).strip()
+    category = str(
+        best.get("법령구분명")
+        or best.get("행정규칙종류")
+        or ("법령" if api_target == "law" else "행정규칙/고시")
+    ).strip()
+    eff_date = format_yyyymmdd(best.get("시행일자") or "")
+    prom_date = format_yyyymmdd(best.get("공포일자") or best.get("발령일자") or "")
+    prom_no = str(best.get("공포번호") or best.get("발령번호") or "").strip()
+    prom_info = f"제{prom_no}호 ({prom_date})" if prom_no else prom_date
+    rev_type = str(best.get("제개정구분명") or best.get("현행연혁코드") or "현행").strip()
+    detail_link = str(best.get("법령상세링크") or best.get("행정규칙상세링크") or "").strip()
+    web_link = _build_law_web_link(api_target, mst_id, latest_title, detail_link)
+
+    return {
+        "api_target": api_target,
+        "mst_id": mst_id,
+        "law_id": law_id,
+        "title": latest_title,
+        "category": category,
+        "effective_date": eff_date,
+        "prom_date": prom_date,
+        "prom_no": prom_no,
+        "promulgation_info": prom_info,
+        "rev_type": rev_type,
+        "link": web_link,
+    }, None
+
+
+def compare_saved_regulation_with_latest(
+    reg: Dict[str, Any],
+    latest_meta: Dict[str, Any],
+) -> Tuple[bool, str]:
+    """
+    DB에 저장된 법령 메타정보와 국가법령정보센터 최신 메타정보를 비교해
+    개정(업데이트 필요) 여부와 변경 요약 문구를 반환합니다.
+    """
+    stored_eff, stored_prom = extract_reg_dates(reg)
+    if "(저장)" in stored_prom:
+        stored_prom = ""
+
+    stored_prom_text = str(reg.get("promulgation_info") or "")
+    m_stored_no = re.search(r"제(\d+)호", stored_prom_text)
+    stored_prom_no = m_stored_no.group(1) if m_stored_no else ""
+    _, _, stored_mst_id = _infer_law_api_meta_from_saved_row(reg)
+
+    latest_eff = str(latest_meta.get("effective_date") or "").strip()
+    latest_prom = str(latest_meta.get("prom_date") or "").strip()
+    latest_prom_no = str(latest_meta.get("prom_no") or "").strip()
+    latest_mst_id = str(latest_meta.get("mst_id") or "").strip()
+    rev_type = str(latest_meta.get("rev_type") or "개정").strip()
+
+    def _is_valid_date(val: str) -> bool:
+        return bool(re.match(r"^\d{4}-\d{2}-\d{2}$", val or ""))
+
+    diffs: List[str] = []
+    if _is_valid_date(stored_eff) and _is_valid_date(latest_eff) and stored_eff != latest_eff:
+        diffs.append(f"시행일 변경({stored_eff} → {latest_eff})")
+    if _is_valid_date(stored_prom) and _is_valid_date(latest_prom) and stored_prom != latest_prom:
+        diffs.append(f"공포·발령일 변경({stored_prom} → {latest_prom})")
+    if stored_prom_no and latest_prom_no and stored_prom_no != latest_prom_no:
+        diffs.append(f"공포·발령번호 변경(제{stored_prom_no}호 → 제{latest_prom_no}호)")
+    if stored_mst_id and latest_mst_id and stored_mst_id != latest_mst_id:
+        diffs.append(f"법령일련번호 변경({stored_mst_id} → {latest_mst_id})")
+
+    if diffs:
+        notice = (
+            f"최신 개정 감지 [{rev_type}]: "
+            + ", ".join(diffs)
+            + f" | 최신 기준: 시행일 {latest_eff}, {latest_meta.get('promulgation_info', '-')}"
+        )
+        return True, notice
+
+    return False, ""
+
+
+def check_saved_regulations_for_updates(
+    force_all: bool = False,
+    progress_callback=None,
+) -> Dict[str, Any]:
+    """
+    Neon DB에 저장된 법령·고시 항목의 개정 여부를 국가법령정보센터 최신 데이터와 비교합니다.
+    - force_all=False: last_checked_at이 NULL이거나 7일 이상 지난 항목만 점검 (주 1회 자동 점검)
+    - force_all=True: [지금 개정 여부 확인] 버튼 클릭 시 모든 법령·고시 항목을 즉시 점검
+    """
+    oc_code = get_secret("LAW_API_OC")
+    if not oc_code or "여기에_" in oc_code:
+        return {
+            "checked": 0,
+            "updates_found": 0,
+            "skipped": 0,
+            "errors": ["`LAW_API_OC`가 설정되지 않아 국가법령정보센터 개정 점검을 수행할 수 없습니다."],
+        }
+
+    all_rows = fetch_saved_regulations(category_filter="전체", search_keyword="", limit=200)
+    target_rows: List[Tuple[Dict[str, Any], str, str]] = []
+    skipped = 0
+
+    for reg in all_rows:
+        api_target, stored_law_id, _ = _infer_law_api_meta_from_saved_row(reg)
+        if not api_target:
+            skipped += 1
+            continue
+        if not force_all and not is_regulation_check_overdue(reg.get("last_checked_at")):
+            skipped += 1
+            continue
+        target_rows.append((reg, api_target, stored_law_id))
+
+    checked = 0
+    updates_found = 0
+    errors: List[str] = []
+
+    for idx, (reg, api_target, stored_law_id) in enumerate(target_rows, start=1):
+        reg_id = int(reg["id"])
+        title = str(reg.get("title") or "").strip()
+        if progress_callback:
+            progress_callback(f"🔍 개정 여부 확인 중 ({idx}/{len(target_rows)}): {title}")
+
+        latest_meta, err_msg = _fetch_latest_law_meta(
+            title=title,
+            api_target=api_target,
+            oc_code=oc_code,
+            stored_law_id=stored_law_id,
+        )
+        if err_msg or not latest_meta:
+            errors.append(f"{title}: {err_msg or '조회 실패'}")
+            continue
+
+        is_changed, notice = compare_saved_regulation_with_latest(reg, latest_meta)
+        mark_regulation_check_result(reg_id, update_needed=is_changed, latest_notice=notice)
+        checked += 1
+        if is_changed:
+            updates_found += 1
+
+    return {
+        "checked": checked,
+        "updates_found": updates_found,
+        "skipped": skipped,
+        "errors": errors,
+    }
+
+
+def refresh_saved_regulation_from_api(reg: Dict[str, Any]) -> Tuple[int, int, str]:
+    """
+    저장된 법령·고시 1건을 국가법령정보센터 최신 본문(lawService.do)으로 다시 내려받아
+    Neon DB의 saved_regulations 레코드를 덮어쓰기 갱신합니다. (기존 메모 유지, update_needed 초기화)
+    """
+    oc_code = get_secret("LAW_API_OC")
+    if not oc_code or "여기에_" in oc_code:
+        raise RuntimeError("`LAW_API_OC`가 설정되지 않아 최신 원문을 갱신할 수 없습니다.")
+
+    api_target, stored_law_id, _ = _infer_law_api_meta_from_saved_row(reg)
+    if not api_target:
+        raise RuntimeError("이 항목은 국가법령정보센터 자동 갱신 대상(법령·고시)이 아닙니다.")
+
+    title = str(reg.get("title") or "").strip()
+    latest_meta, err_msg = _fetch_latest_law_meta(
+        title=title,
+        api_target=api_target,
+        oc_code=oc_code,
+        stored_law_id=stored_law_id,
+    )
+    if err_msg or not latest_meta:
+        raise RuntimeError(f"최신 법령 메타정보 조회 실패: {err_msg}")
+
+    refresh_item: Dict[str, Any] = {
+        "source": "국가법령정보센터",
+        "title": latest_meta["title"],
+        "category": latest_meta["category"],
+        "effective_date": latest_meta["effective_date"],
+        "promulgation_info": latest_meta["promulgation_info"],
+        "rev_type": latest_meta["rev_type"],
+        "link": latest_meta["link"],
+        "api_target": api_target,
+        "mst_id": latest_meta["mst_id"],
+        "law_id": latest_meta["law_id"],
+    }
+    full_doc_text = collect_full_regulation_text_for_save(refresh_item)
+
+    prom_combined = (
+        f"시행/일자: {latest_meta['effective_date']} | "
+        f"번호: {latest_meta['promulgation_info']}"
+    )
+    # 기존 doc_key를 그대로 사용해 중복 레코드 없이 제자리 갱신
+    existing_doc_key = str(reg.get("doc_key") or "").strip() or build_regulation_doc_key(refresh_item)
+    saved_id, char_len = upsert_saved_regulation(
+        source="국가법령정보센터",
+        category=latest_meta["category"],
+        doc_key=existing_doc_key,
+        title=latest_meta["title"],
+        promulgation_info=prom_combined,
+        source_url=latest_meta["link"],
+        full_text=full_doc_text,
+        user_memo=str(reg.get("user_memo") or ""),
+    )
+    return saved_id, char_len, latest_meta["effective_date"]
 
 
 ASCII_BOX_CHARS_RE = re.compile(r"[┌┐└┘├┤┬┴┼─│┏┓┗┛┣┫┳┻╋━┃═║╔╗╚╝╠╣╦╩╬]")
@@ -4078,11 +4757,246 @@ def _render_formatted_regulation_html(
 
 
 # ------------------------------------------------------------------------------
-# [블록 10] 메인 화면 구성 (3개 탭: 빠른 검색 / 신규 법규 검토 / Neon 저장 이력)
-# 비유: 로그인 도어락을 열고 들어온 뒤 실제 현장 검색·교차검토·이력관리를 수행하는 작업실입니다.
+# [블록 10] 메인 화면 구성 (5개 탭: 관련법령 개정현황 / 빠른 검색 / 신규 검토 / 원문 보관함 / 저장 이력)
+# 비유: 로그인 도어락을 열고 들어오면 가장 먼저 '관련법령 개정현황' 대시보드가 열리며,
+#       현장 검색·교차검토·원문 보관·이력관리를 한 손으로 처리하는 작업실입니다.
 # ------------------------------------------------------------------------------
+def _format_checked_timestamp(val: Any) -> str:
+    """last_checked_at 값을 한국 시간(KST) 기준 보기 좋은 문자열(YYYY-MM-DD HH:MM)로 변환합니다."""
+    if not val:
+        return "미점검"
+    try:
+        dt_val: Optional[datetime] = None
+        if isinstance(val, datetime):
+            dt_val = val
+        elif isinstance(val, str):
+            dt_val = datetime.fromisoformat(val.replace("Z", "+00:00"))
+        if dt_val is None:
+            return str(val)[:16]
+        if dt_val.tzinfo is None:
+            dt_val = dt_val.replace(tzinfo=timezone.utc)
+        return dt_val.astimezone(KST).strftime("%Y-%m-%d %H:%M")
+    except Exception:
+        return str(val)[:16]
+
+
+def _run_batch_refresh_updated_regulations(target_rows: List[Dict[str, Any]]) -> None:
+    """update_needed=True인 저장 법령·고시 항목을 국가법령정보센터 최신 원문으로 일괄 갱신합니다."""
+    refreshable = [r for r in target_rows if _infer_law_api_meta_from_saved_row(r)[0] is not None]
+    if not refreshable:
+        st.info("자동 갱신 가능한 국가법령정보센터 법령·고시 항목이 없습니다.")
+        return
+
+    prog = st.empty()
+    ok_cnt = 0
+    total_chars = 0
+    fail_msgs: List[str] = []
+    for idx, reg in enumerate(refreshable, start=1):
+        prog.info(f"🔄 최신 원문 DB 갱신 중 ({idx}/{len(refreshable)}): {reg.get('title', '')}")
+        try:
+            _, char_len, _ = refresh_saved_regulation_from_api(reg)
+            ok_cnt += 1
+            total_chars += char_len
+        except Exception as err:
+            fail_msgs.append(f"- {reg.get('title', '')}: {mask_sensitive_text(err)}")
+    prog.empty()
+
+    if ok_cnt > 0:
+        st.session_state["revision_action_flash"] = (
+            "success",
+            f"✅ 총 {ok_cnt}건의 최신 원문으로 Neon DB를 갱신했습니다! (합계 {total_chars:,}자)",
+        )
+    if fail_msgs:
+        st.session_state["revision_action_warn"] = "일부 항목 갱신 실패:\n" + "\n".join(fail_msgs)
+    st.rerun()
+
+
+def _render_saved_regulation_detail(
+    reg: Dict[str, Any],
+    key_prefix: str,
+    initial_kw: str = "",
+    show_delete: bool = True,
+) -> None:
+    """
+    저장된 원문 1건의 메타정보, 개정 알림/최신 DB 갱신 버튼, 개인 메모,
+    조항·별표 목차 바로가기 + 독립 스크롤 구조화 뷰어, 다운로드/삭제 버튼을 렌더링합니다.
+    """
+    reg_id = int(reg["id"])
+    reg_title = str(reg.get("title") or "제목 없음")
+    reg_cat = str(reg.get("category") or "-")
+    reg_group = classify_regulation_group(reg)
+    reg_full = str(reg.get("full_text") or "")
+    reg_memo = str(reg.get("user_memo") or "")
+    reg_url = str(reg.get("source_url") or "")
+    eff_date, prom_date = extract_reg_dates(reg)
+    saved_at_str = _format_checked_timestamp(reg.get("saved_at"))
+    checked_at_str = _format_checked_timestamp(reg.get("last_checked_at"))
+    is_update_needed = bool(reg.get("update_needed"))
+    latest_notice = str(reg.get("latest_notice") or "").strip()
+    can_refresh = _infer_law_api_meta_from_saved_row(reg)[0] is not None
+
+    # 과거 저장본에 구형 KOSHA URL이나 쿼리 파라미터가 섞여 있어도 신규 포털 고정 URL로 정리
+    if "kosha" in reg_url.lower() and ("guidanceSearch.do" in reg_url or "tech-support/search?" in reg_url):
+        reg_url = KOSHA_PORTAL_GUIDE_URL
+    link_md = f"[공식 원문 바로가기 🔗]({reg_url})" if reg_url else "링크 없음"
+
+    badge_html = ' <span class="update-badge-inline">⚠️ DB 업데이트 필요</span>' if is_update_needed else ""
+    st.markdown(f'<div class="reg-h2">{html.escape(reg_title)}{badge_html}</div>', unsafe_allow_html=True)
+
+    if is_update_needed:
+        st.warning(
+            f"⚠️ **DB 업데이트 필요**\n\n{latest_notice or '국가법령정보센터 최신 공포·시행 정보와 차이가 감지되었습니다.'}"
+        )
+
+    st.markdown(
+        f"- **구분:** `{reg_group}` ({reg_cat}) | **시행일:** `{eff_date}` | **공포일:** `{prom_date}`\n"
+        f"- **출처:** {reg.get('source', '-')} | **최근 개정 점검:** `{checked_at_str}` | **DB 저장:** {saved_at_str}\n"
+        f"- **공식 원문 링크:** {link_md} | **저장 글자 수:** `{len(reg_full):,}자`"
+    )
+
+    if can_refresh:
+        btn_type = "primary" if is_update_needed else "secondary"
+        if st.button(
+            "🔄 최신 원문으로 DB 갱신",
+            key=f"{key_prefix}_refresh_one_{reg_id}",
+            type=btn_type,
+            use_container_width=True,
+        ):
+            try:
+                with st.spinner(f"'{reg_title}' 최신 조문·별표를 국가법령정보센터에서 다시 수집 중..."):
+                    _, new_chars, new_eff = refresh_saved_regulation_from_api(reg)
+                st.session_state["revision_action_flash"] = (
+                    "success",
+                    f"✅ '{reg_title}' 최신 원문 갱신 완료! (시행일: {new_eff} · {new_chars:,}자)",
+                )
+                st.rerun()
+            except Exception as ref_err:
+                st.error(f"❌ 최신 원문 갱신 실패: {mask_sensitive_text(ref_err)}")
+
+    # 1) 개인 메모 수정 및 저장
+    st.divider()
+    col_em, col_eb = st.columns([3, 1.1])
+    with col_em:
+        edited_memo = st.text_input(
+            "📝 내 현장 메모 / 태그",
+            value=reg_memo,
+            key=f"{key_prefix}_memo_input_{reg_id}",
+            placeholder="현장 참고 메모 또는 태그 입력",
+        )
+    with col_eb:
+        st.markdown("<div style='height: 1.75rem;'></div>", unsafe_allow_html=True)
+        if st.button("💾 메모 저장", key=f"{key_prefix}_memo_save_{reg_id}", use_container_width=True):
+            try:
+                update_saved_regulation_memo(reg_id, edited_memo)
+                st.success("메모가 저장되었습니다.")
+                st.rerun()
+            except Exception as m_err:
+                st.error(f"메모 저장 실패: {m_err}")
+
+    # 2) 원문 내 키워드 찾기(하이라이트) + 조항·별표 목차 바로가기 + 독립 스크롤 뷰어
+    st.divider()
+    col_find, col_mode = st.columns([2, 1.7])
+    with col_find:
+        in_doc_kw = st.text_input(
+            "🔍 이 원문 안에서 키워드 찾기 (하이라이트)",
+            value=initial_kw.strip(),
+            key=f"{key_prefix}_indoc_kw_{reg_id}",
+            placeholder="예: 규정량, 국소배기장치, 제36조, 별표 13",
+        )
+    with col_mode:
+        view_mode = st.radio(
+            "원문 보기 방식",
+            options=["📑 조항·별표별 보기", "📄 전체 원문 스크롤"],
+            horizontal=True,
+            key=f"{key_prefix}_view_mode_{reg_id}",
+        )
+
+    sections = _split_regulation_sections(reg_full)
+
+    if view_mode == "📑 조항·별표별 보기" and len(sections) > 1:
+        if in_doc_kw.strip():
+            matched_sections = [
+                (lbl, body) for lbl, body in sections
+                if in_doc_kw.strip().lower() in body.lower()
+            ]
+            if matched_sections:
+                st.caption(
+                    f"🎯 '{in_doc_kw.strip()}' 일치 조항·별표: {len(matched_sections)}개 "
+                    f"(전체 목차 {len(sections)}개 중)"
+                )
+                display_sections = matched_sections
+            else:
+                st.warning(f"'{in_doc_kw.strip()}'와 일치하는 구간이 없어 전체 목차({len(sections)}개)를 표시합니다.")
+                display_sections = sections
+        else:
+            display_sections = sections
+
+        sec_labels = [f"[{i}] {lbl}" for i, (lbl, _) in enumerate(display_sections, start=1)]
+        chosen_sec_label = st.selectbox(
+            "🧭 목차 바로가기 (원하는 제N조 · 별표 · 서식 선택)",
+            options=sec_labels,
+            key=f"{key_prefix}_sec_sel_{reg_id}",
+        )
+        chosen_idx = sec_labels.index(chosen_sec_label)
+        sec_body = display_sections[chosen_idx][1]
+        rendered_sec_html, sec_hits = _render_formatted_regulation_html(
+            sec_body,
+            keyword=in_doc_kw,
+            wrap_scroll_box=True,
+        )
+        if in_doc_kw.strip():
+            st.caption(f"✨ 현재 선택한 조항·별표 내 하이라이트 일치: {sec_hits}곳")
+        st.markdown(rendered_sec_html, unsafe_allow_html=True)
+    else:
+        rendered_full_html, full_hits = _render_formatted_regulation_html(
+            reg_full,
+            keyword=in_doc_kw,
+            wrap_scroll_box=True,
+        )
+        if in_doc_kw.strip():
+            st.caption(f"✨ 전체 원문 내 '{in_doc_kw.strip()}' 하이라이트 일치: {full_hits}곳")
+        st.markdown(rendered_full_html, unsafe_allow_html=True)
+
+    # 3) 다운로드(.md / .txt) 및 선택적 삭제 버튼
+    st.divider()
+    safe_doc_fn = re.sub(r"[^\w가-힣-]", "_", reg_title)[:50]
+    if show_delete:
+        col_d1, col_d2, col_d3 = st.columns(3)
+    else:
+        col_d1, col_d2 = st.columns(2)
+        col_d3 = None
+
+    with col_d1:
+        st.download_button(
+            label="📥 원문(.md)",
+            data=reg_full.encode("utf-8"),
+            file_name=f"{safe_doc_fn}.md",
+            mime="text/markdown",
+            key=f"{key_prefix}_dl_md_{reg_id}",
+            use_container_width=True,
+        )
+    with col_d2:
+        st.download_button(
+            label="📥 원문(.txt)",
+            data=reg_full.encode("utf-8"),
+            file_name=f"{safe_doc_fn}.txt",
+            mime="text/plain",
+            key=f"{key_prefix}_dl_txt_{reg_id}",
+            use_container_width=True,
+        )
+    if show_delete and col_d3 is not None:
+        with col_d3:
+            if st.button("🗑️ 삭제", key=f"{key_prefix}_del_{reg_id}", use_container_width=True):
+                try:
+                    delete_saved_regulation(reg_id)
+                    st.success("보관함에서 삭제되었습니다.")
+                    st.rerun()
+                except Exception as del_err:
+                    st.error(f"삭제 실패: {del_err}")
+
+
 def render_main_app() -> None:
-    # 1번 탭에서 [이 키워드로 현장 법규 검토 이어가기]를 눌렀을 때 2번 탭 입력란을 미리 채워둡니다.
+    # 빠른 검색 탭에서 [이 키워드로 현장 법규 검토 이어가기]를 눌렀을 때 신규 검토 탭 입력란을 미리 채워둡니다.
     if "pending_review_keyword" in st.session_state:
         carried_kw = st.session_state.pop("pending_review_keyword")
         st.session_state["review_chemical_input"] = carried_kw
@@ -4115,13 +5029,273 @@ def render_main_app() -> None:
         st.markdown(f"- 공공데이터포털 KOSHA API: {'🟢 설정됨' if kosha_ok else '🟡 미설정(공개검색 폴백)'}")
         st.markdown("- Neon PostgreSQL DB: 🟢 설정됨")
 
-    # 탭 순서: 1. 빠른 법령·지침 검색(기본 탭) / 2. 신규 법규 검토 / 3. 저장된 원문 보관함 / 4. Neon 저장 이력
-    tab_quick, tab_review, tab_vault, tab_history = st.tabs(
-        ["🔎 빠른 법령·지침 검색", "🔍 신규 법규 검토", "📚 저장된 원문 보관함", "🗂️ Neon 저장 이력"]
+    # [주 1회 자동 개정 점검] 로그인 세션당 1회만, 7일 이상 미점검된 저장 법령·고시가 있을 때 자동 비교
+    if not st.session_state.get("weekly_rev_checked", False):
+        st.session_state["weekly_rev_checked"] = True
+        if law_ok:
+            try:
+                existing_for_check = fetch_saved_regulations(category_filter="전체", search_keyword="", limit=200)
+                overdue_items = [
+                    r for r in existing_for_check
+                    if _infer_law_api_meta_from_saved_row(r)[0] is not None
+                    and is_regulation_check_overdue(r.get("last_checked_at"))
+                ]
+                if overdue_items:
+                    with st.spinner(f"🔄 주 1회 자동 개정 점검 중... (미점검 {len(overdue_items)}건 확인)"):
+                        auto_res = check_saved_regulations_for_updates(force_all=False)
+                    if auto_res["checked"] > 0:
+                        st.session_state["weekly_rev_summary"] = (
+                            f"주 1회 자동 개정 점검 완료: {auto_res['checked']}건 확인 · "
+                            f"DB 업데이트 필요 {auto_res['updates_found']}건 감지"
+                        )
+            except Exception:
+                # 네트워크·API 일시 오류로 로그인 직후 화면 진입이 막히지 않도록 안전하게 무시
+                pass
+
+    # 탭 순서: 1. 관련법령 개정현황(기본 첫 화면) / 2. 빠른 법령·지침 검색 / 3. 신규 법규 검토 / 4. 저장된 원문 보관함 / 5. Neon 저장 이력
+    tab_status, tab_quick, tab_review, tab_vault, tab_history = st.tabs(
+        [
+            "📋 관련법령 개정현황",
+            "🔎 빠른 법령·지침 검색",
+            "🔍 신규 법규 검토",
+            "📚 저장된 원문 보관함",
+            "🗂️ Neon 저장 이력",
+        ]
     )
 
     # ==========================================================================
-    # [탭 1] 빠른 법령·지침 검색 (단일 키워드 · 공공 API 즉시 조회 · AI 토큰 절약)
+    # [탭 1] 관련법령 개정현황 (로그인 직후 기본 화면 · 모바일 최적화 표 · 주 1회 개정 점검)
+    # ==========================================================================
+    with tab_status:
+        st.markdown("#### 📋 관련법령 개정현황")
+        st.caption("Neon DB에 저장된 법령·고시·KOSHA GUIDE의 시행·공포일과 최신 개정 여부를 한눈에 확인합니다.")
+
+        flash_msg = st.session_state.pop("revision_action_flash", None)
+        if flash_msg:
+            f_level, f_text = flash_msg
+            if f_level == "success":
+                st.success(f_text)
+            elif f_level == "warning":
+                st.warning(f_text)
+            else:
+                st.info(f_text)
+
+        flash_warn = st.session_state.pop("revision_action_warn", None)
+        if flash_warn:
+            st.warning(flash_warn)
+
+        auto_summary = st.session_state.get("weekly_rev_summary")
+        if auto_summary:
+            st.info(f"🗓️ {auto_summary}")
+
+        try:
+            all_saved_rows = fetch_saved_regulations(category_filter="전체", search_keyword="", limit=200)
+            update_needed_rows = [r for r in all_saved_rows if bool(r.get("update_needed"))]
+
+            # 가장 최근 점검 시각 계산
+            checked_dates = [
+                _format_checked_timestamp(r.get("last_checked_at"))
+                for r in all_saved_rows
+                if r.get("last_checked_at")
+            ]
+            latest_checked_str = max(checked_dates)[:10] if checked_dates else "미점검"
+
+            # 상단 KPI 요약 카드 (모바일 3열 고정)
+            warn_cls = " warn" if update_needed_rows else ""
+            st.markdown(
+                f"""
+                <div class="status-kpi-grid">
+                    <div class="status-kpi-card">
+                        <div class="status-kpi-label">저장 법령·지침</div>
+                        <div class="status-kpi-value">{len(all_saved_rows)}건</div>
+                    </div>
+                    <div class="status-kpi-card{warn_cls}">
+                        <div class="status-kpi-label">DB 업데이트 필요</div>
+                        <div class="status-kpi-value">{len(update_needed_rows)}건</div>
+                    </div>
+                    <div class="status-kpi-card">
+                        <div class="status-kpi-label">최근 개정 점검</div>
+                        <div class="status-kpi-value" style="font-size:0.9rem;">{html.escape(latest_checked_str)}</div>
+                    </div>
+                </div>
+                """,
+                unsafe_allow_html=True,
+            )
+
+            # 수동 즉시 점검 및 업데이트 필요 항목 일괄 갱신 버튼
+            if update_needed_rows:
+                col_chk, col_upd = st.columns(2)
+                with col_chk:
+                    manual_check_clicked = st.button(
+                        "🔍 지금 개정 여부 확인",
+                        key="status_manual_check_btn",
+                        use_container_width=True,
+                    )
+                with col_upd:
+                    batch_update_clicked = st.button(
+                        f"🔄 업데이트 필요 일괄 갱신 ({len(update_needed_rows)}건)",
+                        key="status_batch_refresh_btn",
+                        type="primary",
+                        use_container_width=True,
+                    )
+            else:
+                manual_check_clicked = st.button(
+                    "🔍 지금 개정 여부 확인 (국가법령정보센터 비교)",
+                    key="status_manual_check_btn",
+                    use_container_width=True,
+                )
+                batch_update_clicked = False
+
+            if manual_check_clicked:
+                chk_prog = st.empty()
+                try:
+                    chk_res = check_saved_regulations_for_updates(
+                        force_all=True,
+                        progress_callback=lambda msg: chk_prog.info(msg),
+                    )
+                    chk_prog.empty()
+                    st.session_state["weekly_rev_summary"] = None
+                    if chk_res["updates_found"] > 0:
+                        st.session_state["revision_action_flash"] = (
+                            "warning",
+                            f"⚠️ 개정 점검 완료: {chk_res['checked']}건 확인 중 "
+                            f"{chk_res['updates_found']}건에서 최신 개정이 감지되었습니다!",
+                        )
+                    else:
+                        st.session_state["revision_action_flash"] = (
+                            "success",
+                            f"✅ 개정 점검 완료: 총 {chk_res['checked']}건 모두 최신 상태입니다.",
+                        )
+                    if chk_res["errors"]:
+                        st.session_state["revision_action_warn"] = (
+                            "일부 항목 점검 참고:\n" + "\n".join([f"- {e}" for e in chk_res["errors"][:6]])
+                        )
+                    st.rerun()
+                except Exception as chk_err:
+                    chk_prog.empty()
+                    st.error(f"❌ 개정 여부 확인 중 오류: {mask_sensitive_text(chk_err)}")
+
+            if batch_update_clicked:
+                _run_batch_refresh_updated_regulations(update_needed_rows)
+
+            # 구분 필터(전체 / 법 / 시행령 / 시행규칙 / 고시 / KOSHA GUIDE) + 검색어 필터
+            col_sf, col_sk = st.columns([1.25, 2.0])
+            with col_sf:
+                status_cat = st.selectbox(
+                    "구분 필터",
+                    options=["전체", "법", "시행령", "시행규칙", "고시", "KOSHA GUIDE"],
+                    index=0,
+                    key="status_cat_filter",
+                    label_visibility="collapsed",
+                )
+            with col_sk:
+                status_kw = st.text_input(
+                    "현황 검색",
+                    key="status_kw_filter",
+                    placeholder="법령·지침명 또는 메모 키워드 검색",
+                    label_visibility="collapsed",
+                )
+
+            # 메모리 내 필터링 (DB 재조회 없이 즉시 반응)
+            filtered_rows: List[Dict[str, Any]] = []
+            kw_low = status_kw.strip().lower()
+            for r in all_saved_rows:
+                grp = classify_regulation_group(r)
+                if status_cat != "전체" and grp != status_cat:
+                    continue
+                if kw_low:
+                    haystack = " ".join(
+                        [
+                            str(r.get("title") or ""),
+                            str(r.get("category") or ""),
+                            str(r.get("user_memo") or ""),
+                            str(r.get("promulgation_info") or ""),
+                            str(r.get("latest_notice") or ""),
+                        ]
+                    ).lower()
+                    if kw_low not in haystack:
+                        continue
+                filtered_rows.append(r)
+
+            if not all_saved_rows:
+                st.info(
+                    "아직 Neon DB에 저장된 법령·지침이 없습니다.\n\n"
+                    "👉 **[🔎 빠른 법령·지침 검색]** 탭에서 산업안전보건법·화학물질관리법·위험물안전관리법 및 "
+                    "KOSHA GUIDE를 검색해 **[💾 원문 DB에 저장]**을 눌러두면 이곳에서 개정현황을 한눈에 관리할 수 있습니다."
+                )
+            elif not filtered_rows:
+                st.info("선택한 구분·검색어 조건에 해당하는 저장 법령·지침이 없습니다.")
+            else:
+                st.caption(f"표시 중: {len(filtered_rows)}건 (구분: {status_cat})")
+
+                # 모바일(갤럭시 S25+ 등) 최적화 핵심 5열 표 (긴 본문·URL·내부 ID 제외)
+                status_table_rows = []
+                for r in filtered_rows:
+                    grp = classify_regulation_group(r)
+                    eff_d, prom_d = extract_reg_dates(r)
+                    if bool(r.get("update_needed")):
+                        upd_label = "⚠️ DB 업데이트 필요"
+                    elif grp == "KOSHA GUIDE":
+                        upd_label = "📘 보관됨"
+                    else:
+                        upd_label = "✅ 최신"
+                    status_table_rows.append(
+                        {
+                            "구분": grp,
+                            "법령·지침명": str(r.get("title") or ""),
+                            "시행일": eff_d,
+                            "공포일": prom_d,
+                            "업데이트 상태": upd_label,
+                        }
+                    )
+
+                st.dataframe(
+                    status_table_rows,
+                    use_container_width=True,
+                    hide_index=True,
+                    column_order=["구분", "법령·지침명", "시행일", "공포일", "업데이트 상태"],
+                    column_config={
+                        "구분": st.column_config.TextColumn("구분", width="small"),
+                        "법령·지침명": st.column_config.TextColumn("법령·지침명", width="medium"),
+                        "시행일": st.column_config.TextColumn("시행일", width="small"),
+                        "공포일": st.column_config.TextColumn("공포일", width="small"),
+                        "업데이트 상태": st.column_config.TextColumn("업데이트 상태", width="small"),
+                    },
+                )
+
+                # 하단 상세 열람 및 최신 DB 갱신 영역
+                st.divider()
+                st.markdown("##### 📖 선택 항목 상세 원문 열람 · 갱신")
+                row_choice_labels = []
+                for idx_r, r in enumerate(filtered_rows, start=1):
+                    grp = classify_regulation_group(r)
+                    warn_prefix = "⚠️ [업데이트 필요] " if bool(r.get("update_needed")) else ""
+                    row_choice_labels.append(f"[{idx_r}] {warn_prefix}{r.get('title', '')} ({grp})")
+
+                selected_label = st.selectbox(
+                    "원문을 열람할 법령·지침 선택",
+                    options=row_choice_labels,
+                    index=0,
+                    key="status_detail_selector",
+                )
+                sel_idx = row_choice_labels.index(selected_label)
+                selected_reg = filtered_rows[sel_idx]
+
+                with st.container(border=True):
+                    _render_saved_regulation_detail(
+                        reg=selected_reg,
+                        key_prefix="status_view",
+                        initial_kw=status_kw,
+                        show_delete=False,
+                    )
+        except Exception as status_err:
+            st.error(
+                f"❌ 관련법령 개정현황 조회 실패: {mask_sensitive_text(status_err)}\n\n"
+                "👉 `NEON_DATABASE_URL` 설정과 DB 연결 상태를 확인해 주세요."
+            )
+
+    # ==========================================================================
+    # [탭 2] 빠른 법령·지침 검색 (단일 키워드 · 공공 API 즉시 조회 · AI 토큰 절약)
     # ==========================================================================
     with tab_quick:
         st.markdown("#### 🔎 키워드 1개로 원문 바로 찾기")
@@ -4186,18 +5360,31 @@ def render_main_app() -> None:
             q_errors: List[str] = q_res["errors"]
             q_logs: List[str] = q_res["logs"]
             q_debug: List[Dict[str, Any]] = q_res.get("debug_records", [])
+            kosha_obsolete_filtered = int(q_res.get("kosha_obsolete_filtered", 0) or 0)
             has_zero_source = (
                 (q_res.get("include_law") and q_res.get("law_count", 0) == 0)
-                or (q_res.get("include_kosha") and q_res.get("kosha_count", 0) == 0)
+                or (
+                    q_res.get("include_kosha")
+                    and q_res.get("kosha_count", 0) == 0
+                    and kosha_obsolete_filtered == 0
+                )
             )
 
             st.divider()
             st.markdown(f"#### 📚 조회 결과 — `{q_kw}` ({len(q_items)}건)")
+            obsolete_cap = f" (폐지 {kosha_obsolete_filtered}건 제외)" if kosha_obsolete_filtered > 0 else ""
             st.caption(
                 f"조회 시각: {q_res['searched_at']} · "
-                f"법령 {q_res.get('law_count', 0)}건 / 별표·서식 {q_res.get('byl_count', 0)}건 / KOSHA {q_res.get('kosha_count', 0)}건 · "
+                f"법령 {q_res.get('law_count', 0)}건 / 별표·서식 {q_res.get('byl_count', 0)}건 / "
+                f"KOSHA 현행 {q_res.get('kosha_count', 0)}건{obsolete_cap} · "
                 "AI 토큰 사용량: 0"
             )
+
+            if q_res.get("include_kosha") and q_res.get("kosha_count", 0) == 0 and kosha_obsolete_filtered > 0:
+                st.info(
+                    "검색된 KOSHA GUIDE 중 폐지 항목을 제외했습니다. "
+                    "현행 지침이 없거나 키워드를 달리해 검색해 보세요."
+                )
 
             # 오류 발생 또는 0건 반환 시 디버그 정보(마스킹된 요청 URL·파라미터, HTTP 상태코드, 실제 응답 500자)를 숨기지 않고 출력
             if q_errors or q_debug:
@@ -4670,7 +5857,7 @@ def render_main_app() -> None:
                 st.code(latest.get("raw_public_data", ""), language="text")
 
     # ==========================================================================
-    # [탭 3] 저장된 원문 보관함 (Neon DB saved_regulations — API 호출 없이 즉시 원문 열람)
+    # [탭 4] 저장된 원문 보관함 (Neon DB saved_regulations — API 호출 없이 즉시 원문 열람)
     # ==========================================================================
     with tab_vault:
         st.markdown("#### 📚 저장된 원문 보관함 (Neon PostgreSQL)")
@@ -4680,7 +5867,7 @@ def render_main_app() -> None:
         with col_vf:
             vault_cat = st.selectbox(
                 "구분 필터",
-                options=["전체", "법령", "고시·행정규칙", "KOSHA GUIDE"],
+                options=["전체", "법령", "법", "시행령", "시행규칙", "고시·행정규칙", "KOSHA GUIDE"],
                 index=0,
                 label_visibility="collapsed",
             )
@@ -4697,154 +5884,65 @@ def render_main_app() -> None:
             saved_rows = fetch_saved_regulations(
                 category_filter=vault_cat,
                 search_keyword=vault_search,
-                limit=50,
+                limit=80,
             )
+            vault_update_needed = [r for r in saved_rows if bool(r.get("update_needed"))]
+
+            col_vc, col_vu = st.columns(2)
+            with col_vc:
+                if st.button("🔍 지금 개정 여부 확인", key="vault_manual_check_btn", use_container_width=True):
+                    v_prog = st.empty()
+                    try:
+                        v_res = check_saved_regulations_for_updates(
+                            force_all=True,
+                            progress_callback=lambda msg: v_prog.info(msg),
+                        )
+                        v_prog.empty()
+                        st.session_state["revision_action_flash"] = (
+                            "warning" if v_res["updates_found"] > 0 else "success",
+                            f"개정 점검 완료: {v_res['checked']}건 확인 · DB 업데이트 필요 {v_res['updates_found']}건",
+                        )
+                        st.rerun()
+                    except Exception as v_chk_err:
+                        v_prog.empty()
+                        st.error(f"❌ 개정 여부 확인 실패: {mask_sensitive_text(v_chk_err)}")
+            with col_vu:
+                if st.button(
+                    f"🔄 업데이트 필요 일괄 갱신 ({len(vault_update_needed)}건)",
+                    key="vault_batch_refresh_btn",
+                    type="primary" if vault_update_needed else "secondary",
+                    disabled=(len(vault_update_needed) == 0),
+                    use_container_width=True,
+                ):
+                    _run_batch_refresh_updated_regulations(vault_update_needed)
+
             if not saved_rows:
                 st.info(
                     "조건에 맞는 저장된 원문이 없습니다.\n\n"
                     "👉 [🔎 빠른 법령·지침 검색] 탭에서 원하는 법령·고시·KOSHA GUIDE의 **[💾 원문 DB에 저장]** 버튼을 눌러 보관함을 채워 보세요."
                 )
             else:
-                st.caption(f"총 {len(saved_rows)}건의 원문이 보관되어 있습니다.")
+                upd_note = f" · ⚠️ DB 업데이트 필요 {len(vault_update_needed)}건" if vault_update_needed else ""
+                st.caption(f"총 {len(saved_rows)}건의 원문이 보관되어 있습니다.{upd_note}")
                 for reg in saved_rows:
-                    reg_id = int(reg["id"])
                     reg_title = str(reg.get("title") or "제목 없음")
                     reg_cat = str(reg.get("category") or "-")
                     reg_full = str(reg.get("full_text") or "")
                     reg_memo = str(reg.get("user_memo") or "")
-                    reg_url = str(reg.get("source_url") or "")
-                    saved_at_str = str(reg.get("saved_at") or "")[:16]
+                    is_upd = bool(reg.get("update_needed"))
 
                     icon = "📘" if "KOSHA" in reg_cat.upper() or "KOSHA" in str(reg.get("source") or "").upper() else "📜"
+                    upd_prefix = "⚠️ [DB 업데이트 필요] " if is_upd else ""
                     memo_tag = f" · 🏷️ {reg_memo[:18]}" if reg_memo else ""
-                    header_text = f"{icon} {reg_title} ({reg_cat} · {len(reg_full):,}자{memo_tag})"
+                    header_text = f"{upd_prefix}{icon} {reg_title} ({reg_cat} · {len(reg_full):,}자{memo_tag})"
 
                     with st.expander(header_text, expanded=False):
-                        # 과거 저장본에 구형 KOSHA URL이나 쿼리 파라미터가 섞여 있어도 신규 포털 고정 URL로 정리
-                        if "kosha" in reg_url.lower() and ("guidanceSearch.do" in reg_url or "tech-support/search?" in reg_url):
-                            reg_url = KOSHA_PORTAL_GUIDE_URL
-                        link_md = f"[공식 원문 바로가기 🔗]({reg_url})" if reg_url else "링크 없음"
-                        st.markdown(f'<div class="reg-h2">{html.escape(reg_title)}</div>', unsafe_allow_html=True)
-                        st.markdown(
-                            f"- **출처:** {reg.get('source', '-')} | **구분:** `{reg_cat}` | **저장 시각:** {saved_at_str}\n"
-                            f"- **시행·공포/지침번호:** {reg.get('promulgation_info', '-')}\n"
-                            f"- **공식 원문 링크:** {link_md} | **저장 글자 수:** `{len(reg_full):,}자`"
+                        _render_saved_regulation_detail(
+                            reg=reg,
+                            key_prefix="vault",
+                            initial_kw=vault_search,
+                            show_delete=True,
                         )
-
-                        # 1) 개인 메모 수정 및 저장
-                        st.divider()
-                        col_em, col_eb = st.columns([3, 1.1])
-                        with col_em:
-                            edited_memo = st.text_input(
-                                "📝 내 현장 메모 / 태그",
-                                value=reg_memo,
-                                key=f"vault_memo_input_{reg_id}",
-                                placeholder="현장 참고 메모 또는 태그 입력",
-                            )
-                        with col_eb:
-                            st.markdown("<div style='height: 1.75rem;'></div>", unsafe_allow_html=True)
-                            if st.button("💾 메모 저장", key=f"vault_memo_save_{reg_id}", use_container_width=True):
-                                try:
-                                    update_saved_regulation_memo(reg_id, edited_memo)
-                                    st.success("메모가 저장되었습니다.")
-                                    st.rerun()
-                                except Exception as m_err:
-                                    st.error(f"메모 저장 실패: {m_err}")
-
-                        # 2) 원문 내 키워드 찾기(하이라이트) + 조항·별표 목차 바로가기 + 독립 스크롤 뷰어
-                        st.divider()
-                        col_find, col_mode = st.columns([2, 1.7])
-                        with col_find:
-                            in_doc_kw = st.text_input(
-                                "🔍 이 원문 안에서 키워드 찾기 (하이라이트)",
-                                value=vault_search.strip(),
-                                key=f"vault_indoc_kw_{reg_id}",
-                                placeholder="예: 규정량, 국소배기장치, 제36조, 별표 24",
-                            )
-                        with col_mode:
-                            view_mode = st.radio(
-                                "원문 보기 방식",
-                                options=["📑 조항·별표별 보기", "📄 전체 원문 스크롤"],
-                                horizontal=True,
-                                key=f"vault_view_mode_{reg_id}",
-                            )
-
-                        sections = _split_regulation_sections(reg_full)
-
-                        if view_mode == "📑 조항·별표별 보기" and len(sections) > 1:
-                            if in_doc_kw.strip():
-                                matched_sections = [
-                                    (lbl, body) for lbl, body in sections
-                                    if in_doc_kw.strip().lower() in body.lower()
-                                ]
-                                if matched_sections:
-                                    st.caption(
-                                        f"🎯 '{in_doc_kw.strip()}' 일치 조항·별표: {len(matched_sections)}개 "
-                                        f"(전체 목차 {len(sections)}개 중)"
-                                    )
-                                    display_sections = matched_sections
-                                else:
-                                    st.warning(f"'{in_doc_kw.strip()}'와 일치하는 구간이 없어 전체 목차({len(sections)}개)를 표시합니다.")
-                                    display_sections = sections
-                            else:
-                                display_sections = sections
-
-                            sec_labels = [f"[{i}] {lbl}" for i, (lbl, _) in enumerate(display_sections, start=1)]
-                            chosen_sec_label = st.selectbox(
-                                "🧭 목차 바로가기 (원하는 제N조 · 별표 · 서식 선택)",
-                                options=sec_labels,
-                                key=f"vault_sec_sel_{reg_id}",
-                            )
-                            chosen_idx = sec_labels.index(chosen_sec_label)
-                            sec_body = display_sections[chosen_idx][1]
-                            rendered_sec_html, sec_hits = _render_formatted_regulation_html(
-                                sec_body,
-                                keyword=in_doc_kw,
-                                wrap_scroll_box=True,
-                            )
-                            if in_doc_kw.strip():
-                                st.caption(f"✨ 현재 선택한 조항·별표 내 하이라이트 일치: {sec_hits}곳")
-                            st.markdown(rendered_sec_html, unsafe_allow_html=True)
-                        else:
-                            rendered_full_html, full_hits = _render_formatted_regulation_html(
-                                reg_full,
-                                keyword=in_doc_kw,
-                                wrap_scroll_box=True,
-                            )
-                            if in_doc_kw.strip():
-                                st.caption(f"✨ 전체 원문 내 '{in_doc_kw.strip()}' 하이라이트 일치: {full_hits}곳")
-                            st.markdown(rendered_full_html, unsafe_allow_html=True)
-
-                        # 3) 다운로드(.md / .txt) 및 삭제 버튼
-                        st.divider()
-                        safe_doc_fn = re.sub(r"[^\w가-힣-]", "_", reg_title)[:50]
-                        col_d1, col_d2, col_d3 = st.columns(3)
-                        with col_d1:
-                            st.download_button(
-                                label="📥 원문(.md)",
-                                data=reg_full.encode("utf-8"),
-                                file_name=f"{safe_doc_fn}.md",
-                                mime="text/markdown",
-                                key=f"vault_dl_md_{reg_id}",
-                                use_container_width=True,
-                            )
-                        with col_d2:
-                            st.download_button(
-                                label="📥 원문(.txt)",
-                                data=reg_full.encode("utf-8"),
-                                file_name=f"{safe_doc_fn}.txt",
-                                mime="text/plain",
-                                key=f"vault_dl_txt_{reg_id}",
-                                use_container_width=True,
-                            )
-                        with col_d3:
-                            if st.button("🗑️ 삭제", key=f"vault_del_{reg_id}", use_container_width=True):
-                                try:
-                                    delete_saved_regulation(reg_id)
-                                    st.success("보관함에서 삭제되었습니다.")
-                                    st.rerun()
-                                except Exception as del_err:
-                                    st.error(f"삭제 실패: {del_err}")
         except Exception as vault_err:
             st.error(
                 f"❌ 원문 보관함 조회 실패: {mask_sensitive_text(vault_err)}\n\n"
@@ -4893,15 +5991,18 @@ def render_main_app() -> None:
                 "👉 `NEON_DATABASE_URL` 설정값이 올바른지 확인해 주세요."
             )
 
-    # 1번 탭에서 [이 키워드로 현장 법규 검토 이어가기] 클릭 시 2번 탭으로 자동 전환
+    # 빠른 검색 탭에서 [이 키워드로 현장 법규 검토 이어가기] 클릭 시 '신규 법규 검토' 탭으로 자동 전환
     if st.session_state.pop("switch_to_review_tab", False):
         components.html(
             """
             <script>
                 try {
                     const tabs = window.parent.document.querySelectorAll('button[data-baseweb="tab"]');
-                    if (tabs && tabs.length >= 2) {
-                        tabs[1].click();
+                    for (const t of tabs) {
+                        if (t.innerText && t.innerText.includes('신규 법규 검토')) {
+                            t.click();
+                            break;
+                        }
                     }
                 } catch (e) {}
             </script>
