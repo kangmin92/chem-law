@@ -7415,24 +7415,23 @@ def render_main_app() -> None:
 
                 prev_sel = st.session_state.get("status_amend_multiselect")
                 if prev_sel is None:
-                    default_sel = flagged_choice_labels[:5] if flagged_choice_labels else all_choice_labels[:1]
-                    st.session_state["status_amend_multiselect"] = default_sel
+                    st.session_state["status_amend_multiselect"] = []
                 else:
-                    valid_prev = [lbl for lbl in prev_sel if lbl in label_to_reg]
-                    if not valid_prev and all_choice_labels:
-                        valid_prev = flagged_choice_labels[:5] if flagged_choice_labels else all_choice_labels[:1]
-                    st.session_state["status_amend_multiselect"] = valid_prev
+                    st.session_state["status_amend_multiselect"] = [
+                        lbl for lbl in prev_sel if lbl in label_to_reg
+                    ]
 
                 selected_labels = st.multiselect(
                     "개정 전후 비교할 법령·고시 선택 (1건 또는 여러 건 선택 가능)",
                     options=all_choice_labels,
+                    placeholder="비교할 법령·고시를 선택해 주세요",
                     key="status_amend_multiselect",
                 )
                 selected_regs = [label_to_reg[lbl] for lbl in selected_labels if lbl in label_to_reg]
 
                 include_ai_batch = st.checkbox(
                     "🤖 원문 근거 AI 핵심 변경 요약(Gemini)도 함께 생성 (체크 해제 시 원문 비교표만 즉시 생성 · AI 토큰 0)",
-                    value=True,
+                    value=False,
                     key="amend_include_ai_chk",
                 )
 
@@ -7530,7 +7529,7 @@ def render_main_app() -> None:
 
                 # 선택된 법령·고시별 결과 렌더링 (신법 DB vs 구법 DB 직접 비교 + 구법 차수 선택 드롭다운)
                 if not selected_regs:
-                    st.info("위 선택창에서 개정 전후 비교표를 확인할 법령·고시를 1건 이상 선택해 주세요.")
+                    st.info("비교할 법령·고시를 위에서 선택하거나 전체 선택 버튼을 눌러 주세요.")
                 else:
                     sel_doc_keys = [str(r.get("doc_key") or "").strip() for r in selected_regs]
                     cached_map = fetch_cached_amendment_analyses_map(sel_doc_keys)
