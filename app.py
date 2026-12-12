@@ -415,76 +415,126 @@ MOBILE_CSS = """
         width: 100%;
         max-width: 100%;
         overflow-x: auto;
-        max-height: 520px;
+        max-height: 540px;
         overflow-y: auto;
         border: 1px solid #cbd5e1;
         border-radius: 10px;
         margin: 0.45rem 0 0.6rem 0;
+        background-color: #ffffff;
         -webkit-overflow-scrolling: touch;
     }
-    .amend-table {
-        width: 100%;
-        border-collapse: collapse;
-        font-size: 0.84rem;
-        line-height: 1.52;
-        background-color: #ffffff;
-        table-layout: fixed;
+    .stMarkdown table.amend-table,
+    table.amend-table {
+        display: table !important;
+        table-layout: fixed !important;
+        width: 100% !important;
+        border-collapse: collapse !important;
+        white-space: normal !important;
+        font-size: 0.92rem !important;
+        font-weight: 400 !important;
+        line-height: 1.56 !important;
+        letter-spacing: normal !important;
+        color: #111827 !important;
+        background-color: #ffffff !important;
+        opacity: 1 !important;
+        -webkit-font-smoothing: antialiased;
+        text-rendering: optimizeLegibility;
+        margin: 0 !important;
+    }
+    .amend-table col.col-no {
+        width: 18%;
+    }
+    .amend-table col.col-type {
+        width: 9%;
+    }
+    .amend-table col.col-old,
+    .amend-table col.col-new {
+        width: 36.5%;
     }
     .amend-table th {
         position: sticky;
         top: 0;
-        z-index: 1;
-        background-color: #f1f5f9;
-        color: #0f172a;
-        font-weight: 700;
+        z-index: 2;
+        background-color: #f1f5f9 !important;
+        color: #0f172a !important;
+        font-size: 0.88rem !important;
+        font-weight: 700 !important;
         text-align: left;
-        padding: 0.48rem 0.5rem;
+        padding: 0.5rem 0.5rem;
         border-bottom: 1px solid #cbd5e1;
         border-right: 1px solid #e2e8f0;
         white-space: nowrap;
+        opacity: 1 !important;
     }
     .amend-table td {
-        padding: 0.45rem 0.5rem;
+        padding: 0.5rem 0.5rem;
         border-bottom: 1px solid #e2e8f0;
         border-right: 1px solid #e2e8f0;
         vertical-align: top;
+        color: #111827 !important;
+        background-color: #ffffff !important;
+        opacity: 1 !important;
         word-break: keep-all;
-        overflow-wrap: anywhere;
+        overflow-wrap: break-word;
     }
-    .amend-table tr:nth-child(even) td {
-        background-color: #f8fafc;
+    .amend-table tbody tr:nth-child(even) td {
+        background-color: #fcfcfd !important;
     }
     .amend-table th:nth-child(1),
     .amend-col-no {
-        width: 17%;
-        font-weight: 700;
-        color: #0f172a;
+        width: 18%;
+        font-size: 0.86rem !important;
+        font-weight: 700 !important;
+        color: #0f172a !important;
+        line-height: 1.45 !important;
+    }
+    .amend-no-inner {
+        display: -webkit-box;
+        -webkit-line-clamp: 4;
+        -webkit-box-orient: vertical;
+        overflow: hidden;
+        text-overflow: ellipsis;
+        word-break: keep-all;
+        overflow-wrap: break-word;
     }
     .amend-table th:nth-child(2),
     .amend-col-type {
-        width: 11%;
-        text-align: center;
+        width: 9%;
+        min-width: 72px;
+        text-align: center !important;
+        padding-left: 0.25rem !important;
+        padding-right: 0.25rem !important;
     }
     .amend-table th:nth-child(3),
     .amend-table th:nth-child(4),
     .amend-col-text {
-        width: 36%;
+        width: 36.5%;
+        color: #111827 !important;
+        opacity: 1 !important;
     }
     .amend-cell-scroll {
-        max-height: 185px;
+        max-height: 220px;
         overflow-y: auto;
-        white-space: normal;
+        white-space: normal !important;
         word-break: keep-all;
-        overflow-wrap: anywhere;
+        overflow-wrap: break-word;
         padding-right: 0.2rem;
+        color: #111827 !important;
+        font-size: 0.92rem !important;
+        font-weight: 400 !important;
+        line-height: 1.56 !important;
+        letter-spacing: normal !important;
+        opacity: 1 !important;
+        -webkit-font-smoothing: antialiased;
     }
     .diff-badge {
         display: inline-block;
-        padding: 0.12rem 0.42rem;
+        padding: 0.14rem 0.42rem;
         border-radius: 999px;
-        font-size: 0.76rem;
+        font-size: 0.78rem;
         font-weight: 700;
         white-space: nowrap;
+        opacity: 1 !important;
     }
     .diff-badge-rev {
         background-color: #fef3c7;
@@ -503,17 +553,59 @@ MOBILE_CSS = """
     }
     .diff-badge-same {
         background-color: #f1f5f9;
-        color: #475569;
+        color: #334155;
         border: 1px solid #cbd5e1;
     }
     .amend-empty-box {
         padding: 0.85rem;
         border: 1px dashed #cbd5e1;
         border-radius: 8px;
-        color: #475569;
-        font-size: 0.88rem;
+        color: #334155;
+        font-size: 0.9rem;
         text-align: center;
         background-color: #f8fafc;
+    }
+    @media (max-width: 768px) {
+        .stMarkdown table.amend-table,
+        table.amend-table {
+            min-width: 680px !important;
+            font-size: 0.92rem !important;
+            color: #111827 !important;
+        }
+        .amend-table col.col-no,
+        .amend-table th:nth-child(1),
+        .amend-col-no {
+            width: 19% !important;
+            min-width: 118px;
+        }
+        .amend-table col.col-type,
+        .amend-table th:nth-child(2),
+        .amend-col-type {
+            width: 10% !important;
+            min-width: 68px;
+        }
+        .amend-table col.col-old,
+        .amend-table col.col-new,
+        .amend-table th:nth-child(3),
+        .amend-table th:nth-child(4),
+        .amend-col-text {
+            width: 35.5% !important;
+            min-width: 240px;
+        }
+        .amend-table th,
+        .amend-table td {
+            padding: 0.42rem 0.42rem;
+        }
+        .amend-cell-scroll {
+            max-height: 200px;
+            color: #111827 !important;
+            font-size: 0.92rem !important;
+            font-weight: 400 !important;
+            line-height: 1.56 !important;
+            letter-spacing: normal !important;
+            opacity: 1 !important;
+            -webkit-font-smoothing: antialiased;
+        }
     }
     @media (max-width: 640px) {
         .block-container {
@@ -531,17 +623,6 @@ MOBILE_CSS = """
         div.stButton > button, div.stFormSubmitButton > button, div.stDownloadButton > button {
             min-height: 44px;
             font-size: 0.94rem;
-        }
-        .amend-table {
-            min-width: 540px;
-            font-size: 0.8rem;
-        }
-        .amend-table th,
-        .amend-table td {
-            padding: 0.38rem 0.4rem;
-        }
-        .amend-cell-scroll {
-            max-height: 150px;
         }
     }
 </style>
@@ -5749,9 +5830,11 @@ def _render_old_new_comparison_table_html(
         old_html = old_html.replace("\n", "<br/>")
         new_html = new_html.replace("\n", "<br/>")
 
+        art_title_plain = str(row.get("조문번호") or "-")
         tr_parts.append(
             "<tr>"
-            f'<td class="amend-col-no">{art_html}</td>'
+            f'<td class="amend-col-no" title="{html.escape(art_title_plain, quote=True)}">'
+            f'<div class="amend-no-inner">{art_html}</div></td>'
             f'<td class="amend-col-type"><span class="diff-badge {b_cls}">{html.escape(chg)}</span></td>'
             f'<td class="amend-col-text"><div class="amend-cell-scroll">{old_html}</div></td>'
             f'<td class="amend-col-text"><div class="amend-cell-scroll">{new_html}</div></td>'
@@ -5761,6 +5844,12 @@ def _render_old_new_comparison_table_html(
     return (
         '<div class="amend-table-wrap">'
         '<table class="amend-table">'
+        "<colgroup>"
+        '<col class="col-no"/>'
+        '<col class="col-type"/>'
+        '<col class="col-old"/>'
+        '<col class="col-new"/>'
+        "</colgroup>"
         "<thead><tr>"
         "<th>조문</th>"
         "<th>변경구분</th>"
