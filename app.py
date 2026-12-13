@@ -10,6 +10,7 @@
 #       클라우드 서류함 열쇠(sqlalchemy), AI 서기(genai)를 가방에서 꺼내는 단계입니다.
 # ------------------------------------------------------------------------------
 from datetime import date, datetime, timedelta, timezone
+import difflib
 import hmac
 import html
 import json
@@ -526,6 +527,29 @@ MOBILE_CSS = """
         letter-spacing: normal !important;
         opacity: 1 !important;
         -webkit-font-smoothing: antialiased;
+    }
+    /* 개정 후(신법 DB) 셀에서 개정 전과 달라진 구간(추가·수정) 강조 스타일 */
+    .diff-added {
+        background-color: #dcfce7 !important;
+        color: #0f172a !important;
+        padding: 0.04rem 0.22rem;
+        border-radius: 4px;
+        border-bottom: 1.5px solid #22c55e;
+        font-weight: 500 !important;
+        opacity: 1 !important;
+        box-decoration-break: clone;
+        -webkit-box-decoration-break: clone;
+    }
+    .diff-added mark.kw-hl {
+        background-color: #fde047 !important;
+        color: #0f172a !important;
+        border: 1px solid #eab308;
+    }
+    .diff-legend-note {
+        font-size: 0.82rem;
+        color: #334155;
+        margin: 0.1rem 0 0.35rem 0;
+        line-height: 1.45;
     }
     .diff-badge {
         display: inline-block;
@@ -5795,6 +5819,154 @@ def _normalize_change_label(raw_label: str) -> str:
     return val or "개정"
 
 
+LEGAL_DIFF_TOKEN_RE = re.compile(
+    r"\r\n|\n|[ \t]+|\d+(?:[.,]\d+)*|[가-힣A-Za-z]+|.",
+    flags=re.DOTALL,
+)
+
+
+def _tokenize_for_legal_diff(text_val: str) -> List[str]:
+    """
+    법령 조문 텍스트를 공백·줄바꿈·수치(5,000 / 12.6)·단어·구두점 토큰으로 분해합니다.
+    원문 글자 하나도 손실되지 않고 `"".join(tokens) == text_val`이 항상 성립합니다.
+    """
+    if not text_val:
+        return []
+    return LEGAL_DIFF_TOKEN_RE.findall(text_val)
+
+
+def _render_diff_segment_html(segment: str, is_changed: bool, keyword: str = "") -> str:
+    """
+    단일 텍스트 조각을 먼저 HTML 이스케이프(+검색어 하이라이트)한 뒤,
+    변경 구간(is_changed=True)이면 줄바꿈(<br/>)을 안전하게 유지하면서 <span class="diff-added">로 감쌉니다.
+    """
+    if not segment:
+        return ""
+
+    if not is_changed or not segment.strip():
+        escaped_hl, _ = _escape_and_highlight_plain(segment, keyword)
+        return escaped_hl.replace("\r\n", "\n").replace("\n", "<br/>")
+
+    # 줄바꿈 경계마다 <span>을 닫고 열어 태그 깨짐 없이 깔끔히 렌더링
+    norm_seg = segment.replace("\r\n", "\n")
+    lines = norm_seg.split("\n")
+    rendered_lines: List[str] = []
+    for ln in lines:
+        if not ln:
+            rendered_lines.append("")
+            continue
+        if not ln.strip():
+            escaped_ws, _ = _escape_and_highlight_plain(ln, keyword)
+            rendered_lines.append(escaped_ws)
+            continue
+        # 앞뒤 순수 공백은 <span> 바깥에 두어 여백이 지저분하게 칠해지지 않게 정리
+        m_lead = re.match(r"^([ \t]*)(.*?)([ \t]*)$", ln)
+        lead_ws, core_txt, trail_ws = (m_lead.group(1), m_lead.group(2), m_lead.group(3)) if m_lead else ("", ln, "")
+        core_hl, _ = _escape_and_highlight_plain(core_txt, keyword)
+        rendered_lines.append(f'{lead_ws}<span class="diff-added">{core_hl}</span>{trail_ws}')
+    return "<br/>".join(rendered_lines)
+
+
+def _highlight_revised_text_diff_html(
+    old_text: str,
+    new_text: str,
+    change_type: str,
+    keyword: str = "",
+) -> str:
+    """
+    개정 후(신법 DB) 원문에서 개정 전(구법 DB)과 달라진 부분(추가·수정된 문구·수치·날짜·조항)만
+    difflib.SequenceMatcher 토큰 단위로 정밀 비교해 <span class="diff-added">로 강조합니다.
+    - 연속 변경 토큰 및 변경 구간 사이의 짧은 공백은 자연스럽게 병합해 끊김 없이 읽히게 처리합니다.
+    - HTML 이스케이프 후 강조 태그 및 검색어 하이라이트를 적용해 태그 깨짐을 원천 차단합니다.
+    """
+    new_val = new_text or "-"
+    old_val = old_text or ""
+
+    if change_type in ("유지", "삭제"):
+        escaped_hl, _ = _escape_and_highlight_plain(new_val, keyword)
+        return escaped_hl.replace("\r\n", "\n").replace("\n", "<br/>")
+
+    if change_type == "신설" or not old_val.strip():
+        return _render_diff_segment_html(new_val, is_changed=True, keyword=keyword)
+
+    old_tokens = _tokenize_for_legal_diff(old_val)
+    new_tokens = _tokenize_for_legal_diff(new_val)
+    matcher = difflib.SequenceMatcher(None, old_tokens, new_tokens, autojunk=False)
+
+    # 1) 토큰별 변경 구간 수집 [(text, is_changed), ...]
+    raw_chunks: List[Tuple[str, bool]] = []
+    for tag, i1, i2, j1, j2 in matcher.get_opcodes():
+        if tag == "equal":
+            raw_chunks.append(("".join(new_tokens[j1:j2]), False))
+        elif tag == "insert":
+            raw_chunks.append(("".join(new_tokens[j1:j2]), True))
+        elif tag == "replace":
+            old_part = "".join(old_tokens[i1:i2])
+            new_part = "".join(new_tokens[j1:j2])
+            # 숫자/연도 토큰(예: 5,000 -> 3,000, 2024 -> 2025)은 숫자 전체를 한 덩어리로 강조해야 가독성이 높으므로
+            # 문자 단위 분할에서 제외하고, 순수 한글 문구 치환일 때만 정밀 대조
+            is_numeric_change = bool(
+                re.fullmatch(r"[\d,.\-%]+", old_part.strip())
+                or re.fullmatch(r"[\d,.\-%]+", new_part.strip())
+            )
+            if (
+                not is_numeric_change
+                and 4 <= len(old_part) <= 45
+                and 4 <= len(new_part) <= 45
+                and "\n" not in old_part
+                and "\n" not in new_part
+            ):
+                char_sm = difflib.SequenceMatcher(None, old_part, new_part, autojunk=False)
+                if char_sm.ratio() >= 0.45:
+                    for c_tag, _, _, cj1, cj2 in char_sm.get_opcodes():
+                        if c_tag == "equal":
+                            raw_chunks.append((new_part[cj1:cj2], False))
+                        elif c_tag in ("insert", "replace"):
+                            raw_chunks.append((new_part[cj1:cj2], True))
+                    continue
+            raw_chunks.append((new_part, True))
+        # tag == "delete": 개정 후 셀에는 존재하지 않으므로 생략
+
+    # 2) 연속 변경 구간 병합 + 두 변경 구간 사이의 짧은 공백/가운뎃점(' ', '·')은 자연스럽게 하나로 연결
+    merged: List[Tuple[str, bool]] = []
+    for seg_txt, is_chg in raw_chunks:
+        if not seg_txt:
+            continue
+        if merged and merged[-1][1] == is_chg:
+            merged[-1] = (merged[-1][0] + seg_txt, is_chg)
+        else:
+            merged.append((seg_txt, is_chg))
+
+    smoothed: List[Tuple[str, bool]] = []
+    idx = 0
+    while idx < len(merged):
+        txt, is_chg = merged[idx]
+        if (
+            not is_chg
+            and smoothed
+            and smoothed[-1][1] is True
+            and idx + 1 < len(merged)
+            and merged[idx + 1][1] is True
+            and "\n" not in txt
+            and len(txt) <= 2
+            and txt.strip() in ("", "·", "ㆍ", ",", "-", "/")
+        ):
+            # [변경] + [짧은 공백/구분자] + [변경] → 하나의 연속 변경 구간으로 병합
+            smoothed[-1] = (smoothed[-1][0] + txt + merged[idx + 1][0], True)
+            idx += 2
+            continue
+        if smoothed and smoothed[-1][1] == is_chg:
+            smoothed[-1] = (smoothed[-1][0] + txt, is_chg)
+        else:
+            smoothed.append((txt, is_chg))
+        idx += 1
+
+    return "".join(
+        _render_diff_segment_html(seg_txt, is_changed=is_chg, keyword=keyword)
+        for seg_txt, is_chg in smoothed
+    )
+
+
 def _render_old_new_comparison_table_html(
     rows: List[Dict[str, str]],
     keyword: str = "",
@@ -5804,7 +5976,9 @@ def _render_old_new_comparison_table_html(
     """
     개정 전후 비교표(조문 | 변경구분 | 개정 전(구법 DB) | 개정 후(신법 DB))를
     스마트폰 화면에서도 가로로 과도하게 삐져나가지 않는 반응형 HTML 표로 렌더링합니다.
-    (원문 문구·수치·조항 번호는 임의로 요약하거나 변형하지 않고 원문 그대로 표시)
+    - 개정 전(구법 DB) 셀은 기준 원문으로 깔끔히 유지하고,
+      개정 후(신법 DB) 셀에는 개정 전 대비 추가·수정된 구간을 정밀 강조(.diff-added)합니다.
+    - 원문 문구·수치·조항 번호는 임의로 요약하거나 변형하지 않고 원문 그대로 표시합니다.
     """
     if not rows:
         return '<div class="amend-empty-box">조건에 해당하는 조문·항목이 없습니다.</div>'
@@ -5824,11 +5998,15 @@ def _render_old_new_comparison_table_html(
 
         old_raw = str(row.get("구법") or "-")
         new_raw = str(row.get("신법") or "-")
-        # 모바일에서 한 행이 너무 길어지지 않도록 표 셀 내부를 독립 스크롤로 제한 (원문 무손실 보존)
+        # 개정 전(구법 DB) 셀은 기준 원문으로 깔끔히 유지, 개정 후(신법 DB) 셀만 달라진 부분 정밀 강조
         old_html, _ = _escape_and_highlight_plain(old_raw, keyword)
-        new_html, _ = _escape_and_highlight_plain(new_raw, keyword)
-        old_html = old_html.replace("\n", "<br/>")
-        new_html = new_html.replace("\n", "<br/>")
+        old_html = old_html.replace("\r\n", "\n").replace("\n", "<br/>")
+        new_html = _highlight_revised_text_diff_html(
+            old_text=old_raw,
+            new_text=new_raw,
+            change_type=chg,
+            keyword=keyword,
+        )
 
         art_title_plain = str(row.get("조문번호") or "-")
         tr_parts.append(
@@ -5842,6 +6020,10 @@ def _render_old_new_comparison_table_html(
         )
 
     return (
+        '<div class="diff-legend-note">'
+        '💡 <strong>개정 후(신법 DB)</strong> 셀의 '
+        '<span class="diff-added">연두색 강조</span> 부분은 개정 전(구법 DB) 대비 추가·수정된 내용입니다.'
+        "</div>"
         '<div class="amend-table-wrap">'
         '<table class="amend-table">'
         "<colgroup>"
